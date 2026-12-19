@@ -1,0 +1,177 @@
+"""Build docs/research/DEMO_RESULTS.md + figures from a finished pipeline run.
+
+    python scripts/make_demo_report.py runs/demo_mianwali_2025
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import geopandas as gpd
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+from PIL import Image  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+
+def main(run: str):
+    rd = Path(run)
+    out = ROOT / "docs" / "research"
+    figs = out / "figures"
+    figs.mkdir(parents=True, exist_ok=True)
+    meta = json.loads((rd / "s2_meta.json").read_text())
+    cfg = json.loads((rd / "config_used.json").read_text())
+    fields = gpd.read_file(rd / "fields_crop.gpkg")
+    crop = json.loads((rd / "crop_results.json").read_text())
+    series = pd.read_parquet(rd / "series.parquet")
+    cc = pd.read_csv(rd / "area_crosscheck.csv")
+    strata = json.loads((rd / "strata.json").read_text())
+    g = meta["grid"]
+    a, _, c, _, e, f = g["transform"]
+    extent = (c, c + a * g["width"], f + e * g["height"], f)
+    rgb = np.asarray(Image.open(rd / "rgb.png"))
+
+    # --- fig 1: RGB | FTW field prob | edges | fields
+    lab = np.load(rd / "labels.npz")
+    fig, ax = plt.subplots(1, 4, figsize=(22, 6))
+    ax[0].imshow(rgb, extent=extent)
+    ax[0].set_title(f"Sentinel-2 median composite ({len(meta['dates'])} clear dates, 2025)")
+    if (rd / "ftw.npz").exists():
+        ftw = np.load(rd / "ftw.npz")
+        im = ax[1].imshow(ftw["field"], extent=extent, vmin=0, vmax=1, cmap="viridis")
+        ax[1].set_title(f"FTW 2025 field probability (max {ftw['field'].max():.2f})")
+        plt.colorbar(im, ax=ax[1], fraction=0.046)
+    ax[2].imshow(lab["edge"].astype(np.float32), extent=extent, cmap="magma")
+    ax[2].set_title("Multi-temporal edge strength (+FTW cue)")
+    ax[3].imshow(rgb, extent=extent)
+    fields.boundary.plot(ax=ax[3], color="yellow", linewidth=0.5)
+    ax[3].set_title(f"Delineated fields (n = {len(fields)})")
+    for x in ax:
+        x.set_xticks([])
+        x.set_yticks([])
+    fig.tight_layout()
+    fig.savefig(figs / "m1_boundaries.png", dpi=110)
+    plt.close(fig)
+
+    # --- fig 2: zoom on fields
+    cx, cy = (extent[0] + extent[1]) / 2, (extent[2] + extent[3]) / 2
+    fig, ax = plt.subplots(figsize=(8, 8))
+    ax.imshow(rgb, extent=extent)
+    fields.boundary.plot(ax=ax, color="yellow", linewidth=0.8)
+    ax.set_xlim(cx - 750, cx + 750)
+    ax.set_ylim(cy - 750, cy + 750)
+    ax.set_title("Delineated fields, 1.5 km zoom")
+    ax.set_xticks([])
+    ax.set_yticks([])
+    fig.savefig(figs / "m1_zoom.png", dpi=110, bbox_inches="tight")
+    plt.close(fig)
+
+    # --- fig 3: cluster profiles NDVI + CIre, fig 4 map by cluster
+    fig, ax = plt.subplots(1, 2, figsize=(16, 5))
+    for k, idx in enumerate(["NDVI", "CIre"]):
+        s = series[series["index"] == idx].merge(fields[["field_id", "cluster"]], on="field_id")
+        s = s[s.cluster >= 0]
+        for cl, grp in s.groupby("cluster"):
+            m = grp.groupby("date")["value"].agg(["mean", "std"])
+            n = grp.field_id.nunique()
+            ax[k].plot(m.index, m["mean"], label=f"group {int(cl)} ({n} fields)")
+            ax[k].fill_between(m.index, m["mean"] - m["std"], m["mean"] + m["std"], alpha=0.12)
+        ax[k].set_title(f"{idx} profile per crop group (mean ± 1 sd)")
+        ax[k].legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(figs / "m2_group_profiles.png", dpi=110)
+    plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(8, 8))
+    ax.imshow(rgb, extent=extent)
+    fields[fields.cluster >= 0].plot(ax=ax, column="cluster", categorical=True, legend=True, alpha=0.6,
+                                     cmap="tab10")
+    ax.set_title("Fields by unsupervised crop group")
+    ax.set_xticks([])
+    ax.set_yticks([])
+    fig.savefig(figs / "m2_group_map.png", dpi=110, bbox_inches="tight")
+    plt.close(fig)
+
+    # --- numbers
+    ftw_line = ""
+    if (rd / "ftw.npz").exists():
+        ftw = np.load(rd / "ftw.npz")
+        ftw_line = (f"| FTW 2025 field probability over AOI | max **{ftw['field'].max():.3f}**, "
+                    f"share > 0.5 = **{(ftw['field'] > 0.5).mean():.4f}** |\n")
+    aef_line = ""
+    if (rd / "aef.npz").exists():
+        aef = np.load(rd / "aef.npz")["aef"]
+        aef_line = f"| AlphaEarth {cfg['crop']['aef_year']} embeddings | 64-d, valid pixels {np.isfinite(aef[0]).mean():.1%} |\n"
+    sizes = fields.groupby("cluster")["acres"].agg(["count", "sum", "median"]).round(2)
+    areas = pd.Series(strata["areas_m2"]) / 4046.8564224
+    alloc = pd.Series(strata["allocation"])
+    ph = fields.groupby("cluster")[["NDVI_peak_day", "NDVI_sos_day", "NDVI_n_seasons", "NDVI_max", "CIre_max"]].median().round(2)
+
+    md = f"""# Demo results: real Sentinel-2 data, Mianwali (2025)
+
+Generated by `scripts/make_demo_report.py` from `{rd.as_posix()}`. **This is a demo AOI, not the VGreen pilot.** No crop labels exist yet, so crop groups are unsupervised and no acreage is reported without a reference sample (see RESEARCH_ANALYSIS.md §6).
+
+## Run inputs
+
+| Item | Value |
+|---|---|
+| AOI | {cfg['aoi']['description']}; bbox {cfg['aoi']['bbox']} |
+| Grid | {g['crs']}, {g['width']} × {g['height']} px at {cfg['season']['resolution']} m ({g['width'] * g['height'] * cfg['season']['resolution']**2 / 4046.856:,.0f} acres) |
+| Season | {meta['start']} → {meta['end']} |
+| Sentinel-2 dates used | **{len(meta['dates'])}** (AOI ≥ {cfg['season']['min_clear_fraction']:.0%} clear by SCL, clearest per {cfg['season']['min_days_between']}-day window) |
+{ftw_line}{aef_line}
+## Module 1: boundaries
+
+![boundaries](figures/m1_boundaries.png)
+![zoom](figures/m1_zoom.png)
+
+| Metric | Value |
+|---|---|
+| Fields delineated | **{len(fields)}** |
+| Delineated area | {fields.acres.sum():,.1f} acres ({fields.kanal.sum():,.0f} kanal) |
+| Field size: median / mean / p90 | {fields.acres.median():.2f} / {fields.acres.mean():.2f} / {fields.acres.quantile(0.9):.2f} acres |
+| Segments flagged > max size | {int(fields.large_segment.sum())} |
+
+**Area cross-check** (geodesic = reference):
+
+{cc.round(4).to_markdown(index=False)}
+
+Per field, |UTM − geodesic| averages {fields.utm_vs_geodesic_pct.abs().mean():.3f} %. The UTM scale factor k² predicts {fields.utm_k2_expected_pct.mean():.3f} %, so the projection error is systematic and fully explained. Per field, |raster − polygon| averages {fields.raster_vs_geodesic_pct.abs().mean():.2f} % (p95 {fields.raster_vs_geodesic_pct.abs().quantile(0.95):.2f} %), which comes from discretisation and simplification. The raster *total* equals the polygon total by construction, because both tile the same 10 m cropland mask, so only the per-field figure is an independent check. **Boundary accuracy is not yet measured**: it needs reference polygons digitised from drone imagery (§3.4 of the analysis).
+
+## Module 2: crop groups (unsupervised)
+
+![profiles](figures/m2_group_profiles.png)
+![groups](figures/m2_group_map.png)
+
+k = {crop['clustering']['k']} chosen by silhouette {crop['clustering']['silhouette']}.
+
+{sizes.rename(columns={'count': 'fields', 'sum': 'acres (unadjusted)', 'median': 'median field acres'}).to_markdown()}
+
+Median phenology per group (days since {meta['start']}):
+
+{ph.to_markdown()}
+
+These groups are profile families such as single-season, double-cropped (rabi + kharif) or late-sown fields, **not named crops**. Naming them needs VGreen ground truth.
+
+## Module 3: reference sample design
+
+| Stratum | Mapped acres | Sample points |
+|---|---|---|
+""" + "\n".join(f"| {k} | {areas[k]:,.1f} | {alloc.get(k, 0)} |" for k in areas.index) + f"""
+
+Total **{int(alloc.sum())}** points, ready in `reference_sample.csv` for VGreen field staff. Once the crop at each point is recorded, the dashboard computes error-adjusted acres with a 95 % CI.
+"""
+    (out / "DEMO_RESULTS.md").write_text(md, encoding="utf-8")
+    print(f"wrote {out / 'DEMO_RESULTS.md'} and {len(list(figs.glob('*.png')))} figures")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1] if len(sys.argv) > 1 else "runs/demo_mianwali_2025")

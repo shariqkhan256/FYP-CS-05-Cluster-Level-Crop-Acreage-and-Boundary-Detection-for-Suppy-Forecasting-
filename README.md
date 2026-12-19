@@ -1,0 +1,99 @@
+# Cluster-Level Crop Acreage and Boundary Detection for Supply Forecasting
+
+FYP CS-05, Namal University, with industry partner **VGreen**. This is a working prototype that turns free satellite imagery into:
+
+1. **Field boundaries** with verified acreage (Module 1).
+2. **Crop identification** from NDVI and red-edge **chlorophyll** time-series, plus AlphaEarth embeddings (Module 2).
+3. **Error-adjusted cluster acreage with a 95 % confidence interval** and a **supply signal** (Module 3).
+
+All of this is shown on a dashboard built for VGreen's procurement and planning teams.
+
+The literature study and the evidence behind every design choice are in **[docs/research/RESEARCH_ANALYSIS.md](docs/research/RESEARCH_ANALYSIS.md)**. Measured results on real data are in **[docs/research/DEMO_RESULTS.md](docs/research/DEMO_RESULTS.md)**.
+
+## Architecture
+
+```
+ Sentinel-2 L2A (AWS Earth Search, free)    FTW 2.5 m boundary prob.    AlphaEarth 64-d embeddings
+            │                                        │                              │
+            ▼                                        │                              │
+ Stage 1  ingest: SCL cloud screening, 8-day thinning, co-registered 10 m UTM cube  │
+            │                                        │                              │
+            ▼                                        ▼                              │
+ Module 1 boundaries: multi-temporal edges (+FTW cue) → cropland mask → watershed   │
+          → NDVI-profile region merging → polygons → area ×3 (geodesic/UTM/raster)  │
+            │                                                                       ▼
+ Module 2 crop id: pure-pixel zonal stats of 11 indices → despike → 10-day grid → Savitzky-Golay
+          → phenology → (a) clustering (no labels)  (b) RF / LightGBM + spatial CV + chlorophyll ablation
+            │
+            ▼
+ Module 3 acreage: strata (map classes + non-field) → stratified random reference sample (field sheet)
+          → VGreen field checks → Olofsson (2014) estimator → acres ± 95 % CI → harvest curve × yield range
+            │
+            ▼
+ Dashboard (Streamlit + pydeck): overview · boundaries · crop id · acreage & supply · method
+```
+
+## Quick start
+
+```bash
+pip install -r requirements.txt
+
+# 1. run the pipeline on the demo AOI (Mianwali, 2025; downloads ~40 Sentinel-2 dates, ~5 min)
+python -m cropacre.pipeline --config configs/demo_mianwali.yaml
+
+# 2. open the dashboard
+streamlit run app/streamlit_app.py
+
+# 3. after VGreen staff fill reference_crop in runs/<aoi>/reference_sample.csv
+python -m cropacre.pipeline --config configs/demo_mianwali.yaml --stages estimate \
+       --reference runs/demo_mianwali_2025/reference_sample_filled.csv
+
+# optional: tune boundary parameters on fields digitised from drone imagery
+python -m cropacre.boundary.calibrate --config configs/demo_mianwali.yaml --reference my_fields.geojson
+
+# tests (incl. reproduction of the Olofsson et al. 2014 worked example)
+python -m pytest tests -q
+```
+
+## Switching to the VGreen pilot
+
+Copy `configs/demo_mianwali.yaml` and set the following. No code changes are needed.
+
+| Setting | From VGreen |
+|---|---|
+| `aoi.bbox` | Cluster extent |
+| `season.start/end` | Crop season |
+| `crop.labels_path`, `crop.label_column` | Ground-truth plots (GeoJSON/GPKG points or polygons) |
+| `crop.target_crop` | Pilot crop name as written in the labels |
+| `supply.*` | Emergence-to-harvest days and yield range per acre (yield is an input, never forecast) |
+
+## Repository layout
+
+```
+cropacre/
+  data/sentinel2.py      Stage 1: STAC search, SCL screening, co-registered cube
+  data/external.py       FTW boundary probabilities, AlphaEarth embeddings
+  indices.py             NDVI, EVI, GNDVI, NDRE, CIre, CIgreen, MTCI, S2REP, IRECI, MCARI, NDMI
+  boundary/segment.py    Module 1 delineation (watershed | slic | felzenszwalb + merging)
+  boundary/area.py       acres/kanal, geodesic vs UTM vs raster cross-check
+  boundary/evaluate.py   IoU, mIoU, detection rate, over/under-segmentation
+  boundary/calibrate.py  parameter grid search against reference polygons
+  crop/features.py       per-field time series + phenology (+ AEF)
+  crop/classify.py       RF / LightGBM, spatial CV, feature ablation, importance
+  crop/cluster.py        unsupervised crop groups
+  acreage/estimator.py   Olofsson et al. (2014) stratified estimator
+  acreage/sampling.py    sample size, allocation, field sheet
+  acreage/supply.py      harvest curve and supply projection
+  pipeline.py            CLI orchestrating all stages
+app/                     Streamlit dashboard (streamlit_app.py + app_pages/)
+configs/                 run configurations
+docs/research/           research analysis + demo results
+tests/                   unit tests (synthetic scenes + published worked example)
+```
+
+## Data licences
+
+- **Sentinel-2:** Copernicus open licence.
+- **FTW global data:** CC-BY.
+- **AlphaEarth Foundations Satellite Embedding:** CC-BY-4.0. Attribution: "The AlphaEarth Foundations Satellite Embedding dataset is produced by Google and Google DeepMind."
+- **Basemap tiles:** © CARTO, © OpenStreetMap contributors.
