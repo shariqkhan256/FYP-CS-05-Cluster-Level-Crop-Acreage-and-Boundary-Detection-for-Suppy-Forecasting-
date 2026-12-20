@@ -1,0 +1,9 @@
+# pipeline outputs and caches (re-creatable from configs)
+runs/
+data_cache/
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+# Office lock files
+~$*

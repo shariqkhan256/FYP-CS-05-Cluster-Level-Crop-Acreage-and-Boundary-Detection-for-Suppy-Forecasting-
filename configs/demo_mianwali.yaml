@@ -1,0 +1,43 @@
+# Demo run - NOT the VGreen pilot.
+# The pilot crop, cluster boundary and season are still to be fixed with VGreen
+# (proposal sec. 3). This AOI was picked from Sentinel-2 imagery as a ~5 x 5 km
+# block of irrigated cropland east of the Indus near Mianwali, so the whole
+# pipeline can be exercised on real data. Replace bbox/season/crop/supply with
+# VGreen's values when they arrive; no code changes are needed.
+aoi:
+  name: demo_mianwali_2025
+  bbox: [71.4847, 32.6366, 71.5381, 32.6816]   # min_lon, min_lat, max_lon, max_lat
+  description: Irrigated cropland east of the Indus, Mianwali district (demo AOI)
+
+season:
+  start: "2025-01-01"
+  end: "2025-12-31"          # calendar year -> aligns with AlphaEarth annual embeddings (2025)
+  max_scene_cloud: 60
+  min_clear_fraction: 0.85
+  resolution: 10
+  min_days_between: 8       # clearest date per 8-day window
+
+boundary:
+  method: watershed           # watershed | slic | felzenszwalb
+  upsample: 2                 # segment at 5 m
+  use_ftw: true
+  ftw_year: 2025
+  ftw_weight: 0.3
+
+crop:
+  target_crop: null           # e.g. the VGreen pilot crop, once agreed
+  labels_path: null           # VGreen ground-truth plots (GeoJSON/GPKG) when available
+  label_column: crop
+  use_aef: true
+  aef_year: 2025
+  regular_step_days: 10
+
+supply:                       # all values to be supplied by VGreen - nothing assumed
+  crop_name: null
+  days_emergence_to_harvest_min: null
+  days_emergence_to_harvest_max: null
+  yield_per_acre_low: null
+  yield_per_acre_high: null
+  yield_unit: maund
+
+output_dir: runs
