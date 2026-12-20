@@ -58,8 +58,9 @@ with left, st.container(border=True):
     tip = {"Field": "field_id", "Acres": "acres", "Kanal": "kanal", "Boundary confidence": "boundary_strength"}
     map_key = f"b_map_{view}"
     picked = selected_field(st.session_state.get(map_key))
-    if picked is not None:
-        st.session_state.b_sel_field = picked
+    if picked is not None and picked != st.session_state.get("b_last_pick"):
+        st.session_state.b_last_pick = picked
+        st.session_state.b_field_box = picked
     if view == "Field size":
         vmax = float(fields.acres.quantile(0.95))
         fill = fill_by_value(fields, "acres", 0, vmax, BLUES)
@@ -71,17 +72,19 @@ with left, st.container(border=True):
                                         fmt="{:.2f}")
     else:
         fill, legend_fn = None, lambda: st.caption(  # noqa: E731
-            "White lines = field boundaries over the season's true-colour composite. Click a field for details.")
+            "White lines = field boundaries over the season's true-colour composite. Hover a field for its number.")
     ev = field_map(rd, fields=fields, fill=fill, background=sp and sp["rgb_year"], tooltip=tip,
-                   highlight=st.session_state.get("b_sel_field"), height=560, key=map_key, selectable=True,
+                   highlight=st.session_state.get("b_field_box"), height=560, key=map_key, selectable=True,
                    alt="Delineated field boundaries over the satellite image")
     legend_fn()
 
 with right, st.container(border=True, height="stretch"):
-    fid = st.session_state.get("b_sel_field")
-    if fid is None or fid not in set(fields.field_id):
+    fid = st.selectbox("Field #", sorted(fields.field_id.astype(int).tolist()), index=None, key="b_field_box",
+                       placeholder="Type or pick a field number", help="Hover the map to see a field's number.")
+    if fid is None:
         st.subheader("Field details", anchor=False)
-        st.caption(":material/touch_app: Click a field on the map.")
+        st.caption(":material/touch_app: Hover a field on the map to see its number and area, then enter it above "
+                   "for acres, kanal, marla, the area check and a Google Maps link.")
         big = fields.nlargest(1, "acres").iloc[0]
         st.caption(f"Largest field: #{int(big.field_id)} ({big.acres:.1f} ac). Smallest kept field: "
                    f"{fields.acres.min() * 160:.0f} marla.")

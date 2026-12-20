@@ -5,7 +5,7 @@ import pydeck as pdk
 import streamlit as st
 
 from common import load_table, mtime, require_run, run_files
-from viz import LETTERS, UNASSIGNED, field_map, fill_by_category, group_color, hex_rgb, legend, season_products
+from viz import CROP_COLORS, LETTERS, STATUS_COLORS, UNASSIGNED, field_map, fill_by_category, group_color, hex_rgb, legend, season_products
 
 from cropacre import units
 from cropacre.acreage.estimator import stratified_area_estimate
@@ -30,7 +30,16 @@ def stratum_name(s: str) -> str:
 def stratum_color(s: str) -> str:
     if s.startswith("cluster_") and s[8:].lstrip("-").isdigit():
         return group_color(int(s[8:]))
-    return UNASSIGNED
+    if s in CROP_COLORS:
+        return CROP_COLORS[s]
+    return {"Other or not cropped": STATUS_COLORS["Unfamiliar crop"], "non_field": "#e8eaed"}.get(s, UNASSIGNED)
+
+
+def stratum_key(fields: pd.DataFrame) -> pd.Series:
+    """Same rule as cropacre.pipeline.strata_for: crop map if the croptype stage ran, else groups."""
+    if "predicted_crop" in fields and fields["predicted_crop"].notna().any():
+        return fields["predicted_crop"].fillna("unclassified").astype(str)
+    return "cluster_" + fields["cluster"].fillna(-1).astype(int).astype(str)
 
 
 areas = pd.Series(strata["areas_m2"])
@@ -49,7 +58,7 @@ filled_path = rd / "reference_sample_filled.csv"
 if filled_path.exists():
     ref = pd.read_csv(filled_path)
 supply_ready = all(cfg.get("supply", {}).get(k) for k in ("yield_per_acre_low", "yield_per_acre_high"))
-steps = [(":material/layers:", "Strata", "Map split into crop groups + outside fields", True),
+steps = [(":material/layers:", "Strata", "Map split by crop (or crop group) + outside fields", True),
          (":material/pin_drop:", "Sample points", f"{len(sample)} random points generated", True),
          (":material/directions_walk:", "Field visit", "VGreen staff record the crop at each point", ref is not None),
          (":material/calculate:", "Adjusted acres", "Acres ± 95 % CI per crop", ref is not None),
@@ -68,7 +77,7 @@ with st.container(border=True):
     st.subheader("Field-check sample", anchor=False)
     left, right = st.columns([3, 2], gap="medium")
     with left:
-        fields["stratum"] = "cluster_" + fields["cluster"].fillna(-1).astype(int).astype(str)
+        fields["stratum"] = stratum_key(fields)
         fields["stratum_name"] = fields["stratum"].map(stratum_name)
         fields["point"] = "–"
         colors = {stratum_name(s): stratum_color(s) for s in areas.index}
@@ -99,8 +108,11 @@ with st.container(border=True):
         with st.container(horizontal=True):
             st.download_button("Field sheet (CSV)", (rd / "reference_sample.csv").read_bytes(), "reference_sample.csv",
                                mime="text/csv", icon=":material/download:")
-        st.caption(f"Strata follow the pipeline's crop groups (k = {len([s for s in areas.index if s != 'non_field'])}); "
-                   "the 'Outside fields' stratum catches crop the boundary step missed.")
+        by_crop = any(s_ in CROP_COLORS for s_ in areas.index)
+        st.caption((f"Strata follow the crop map ({len([s_ for s_ in areas.index if s_ in CROP_COLORS])} crops + "
+                    "'Other or not cropped'); " if by_crop else
+                    f"Strata follow the pipeline's crop groups (k = {len([s_ for s_ in areas.index if s_ != 'non_field'])}); ")
+                   + "the 'Outside fields' stratum catches crop the boundary step missed.")
 
 # ----------------------------------------------------------------- precision planner
 with st.expander("How many points are needed? (precision planner)", icon=":material/tune:"):
@@ -186,9 +198,10 @@ with st.container(border=True):
         long["kind"] = long["kind"].map({"mapped_acres": "Map count", "adjusted_acres": "Adjusted (with 95 % CI)"})
         y = alt.Y("class_name:N", title=None, axis=alt.Axis(labelFontWeight="bold"))
         bars = alt.Chart(long).mark_bar(cornerRadiusEnd=4, height=14).encode(
-            x=alt.X("acres:Q", title=f"Acres{tag}", axis=alt.Axis(gridOpacity=0.4)), y=y, yOffset="kind:N",
-            color=alt.Color("kind:N", title=None, scale=alt.Scale(range=["#9dc8f7", "#257de0"]),
-                            legend=alt.Legend(orient="top")),
+            x=alt.X("acres:Q", title=f"Acres{tag}", axis=alt.Axis(gridOpacity=0.4)), y=y, yOffset=alt.YOffset("kind:N", sort=["Map count", "Adjusted (with 95 % CI)"]),
+            color=alt.Color("kind:N", title=None, legend=alt.Legend(orient="top"),
+                            scale=alt.Scale(domain=["Map count", "Adjusted (with 95 % CI)"],
+                                            range=["#9dc8f7", "#1b64be"])),
             tooltip=[alt.Tooltip("class_name:N", title="Class"), alt.Tooltip("kind:N", title=""),
                      alt.Tooltip("acres:Q", format=",.0f")])
         err = alt.Chart(summ).mark_errorbar(ticks=True, thickness=2, color="#14201A").encode(
@@ -240,7 +253,7 @@ with st.container(border=True):
     elif go:
         share = (est.error_matrix_counts[crop] / est.error_matrix_counts.sum(axis=1)).to_dict() \
             if crop in est.error_matrix_counts else {}
-        key = "cluster_" + fields["cluster"].fillna(-1).astype(int).astype(str)
+        key = stratum_key(fields)
         f = fields.assign(w_acres=fields["acres"] * key.map(share).fillna(0))
         curve = harvest_curve(f[f.w_acres > 0], cfg["season"]["start"], int(dmin), int(max(dmin, dmax)),
                               weight_col="w_acres")

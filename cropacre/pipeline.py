@@ -8,7 +8,9 @@ Stages and outputs (runs/<aoi.name>/):
   ingest      s2_cube.npz, s2_meta.json, ftw.npz, aef.npz          (Stage 1)
   boundaries  fields.gpkg, labels.npz, area_crosscheck.csv, rgb.png  (Module 1)
   crop        features.parquet, series.parquet, crop_results.json,
-              fields_crop.gpkg                                       (Module 2)
+              fields_crop.gpkg                                       (Module 2a: cropping-pattern groups)
+  croptype    composites_<season>.npz, croptype_<season>.parquet,
+              croptype.json; crop columns in fields_crop.gpkg       (Module 2b: crop types)
   sample      reference_sample.gpkg/.csv  for VGreen field staff      (Module 3)
   estimate    acreage_estimate.json / .csv                            (Module 3)
 """
@@ -63,6 +65,9 @@ def stage_ingest(cfg: RunConfig):
                 np.savez_compressed(rd / "aef.npz", aef=aef.astype(np.float16))
                 log(f"ingest: AlphaEarth {cfg.crop.aef_year} embeddings, valid share "
                     f"{np.isfinite(aef[0]).mean():.3f}")
+            else:
+                log(f"ingest: AlphaEarth {cfg.crop.aef_year} layer not published for this area yet "
+                    "(annual layers appear after the year ends) - continuing with spectral features only")
         except Exception as exc:
             log(f"ingest: AlphaEarth unavailable ({exc})")
     return data
@@ -176,6 +181,146 @@ def stage_crop(cfg: RunConfig):
     return out
 
 
+# ----------------------------------------------------------------------------- module 2b
+def croptype_seasons(cfg: RunConfig) -> list[tuple[str, int]]:
+    """Survey seasons whose whole window lies inside the run's season (and in the past)."""
+    from .crop.croptype import SEASONS, season_window
+
+    if cfg.crop.croptype_seasons:
+        return [(s.split(":")[0].lower(), int(s.split(":")[1])) for s in cfg.crop.croptype_seasons]
+    y = int(cfg.season.end[:4])
+    today = time.strftime("%Y-%m-%d")
+    out = []
+    for season in SEASONS:
+        start, end = season_window(season, y)
+        if end <= cfg.season.end and end < today:
+            out.append((season, y))
+    return out
+
+
+def _fill_months(X: np.ndarray, counts: np.ndarray, min_pixels: int = 1) -> tuple[np.ndarray, np.ndarray]:
+    """Linear interpolation over months with no clear pixel (as the survey preprocessing did);
+    returns filled X and the number of observed months per field."""
+    X = X.copy()
+    obs = counts >= min_pixels
+    X[~obs] = np.nan
+    T = X.shape[1]
+    t = np.arange(T)
+    for i in np.where((~obs).any(1) & obs.any(1))[0]:
+        o = obs[i]
+        for c in range(X.shape[2]):
+            X[i, :, c] = np.interp(t, t[o], X[i, o, c])
+    return X, obs.sum(1)
+
+
+def build_season_composites(cfg: RunConfig) -> dict:
+    """Download monthly composites of every crop-type season and reduce them to per-field
+    features (cached in composites_<season><year>.npz). Returns {key: npz path}."""
+    from .crop import croptype as ct
+    from .crop.features import native_label_map
+    from .data import sentinel2 as s2
+    from .data.composites import IDX_NDVI, field_stats, monthly_composites
+
+    rd = cfg.run_dir
+    meta = json.loads((rd / "s2_meta.json").read_text())
+    grid = s2.Grid.from_json(meta["grid"])
+    L = np.load(rd / "labels.npz")
+    lab10 = native_label_map(L["labels"], int(L["upsample"]), pure=False)
+    fid = gpd.read_file(rd / "fields.gpkg", ignore_geometry=True).field_id.values.astype(int)
+    out = {}
+    for season, year in croptype_seasons(cfg):
+        key = f"{season}{year}"
+        comp_path = rd / f"composites_{key}.npz"
+        out[key] = comp_path
+        if comp_path.exists() and np.array_equal(np.load(comp_path)["fid"], fid):
+            continue
+        start, end = ct.season_window(season, year)
+        log(f"M2b: monthly composites for {ct.season_name(season, year)} ({start} .. {end})")
+        c = monthly_composites(meta["bbox"], grid, start, end, log=log)
+        X, counts = field_stats(lab10, c["data"], fid)
+        np.savez_compressed(comp_path, X=X, counts=counts, months=c["months"], fid=fid,
+                            ndvi=c["data"][:, IDX_NDVI].astype(np.float16), n_obs=c["n_obs"],
+                            scenes=json.dumps(c["scenes"]))
+    return out
+
+
+def stage_croptype(cfg: RunConfig):
+    from .crop import croptype as ct
+
+    rd = cfg.run_dir
+    seasons = croptype_seasons(cfg)
+    if not cfg.crop.croptype or not seasons:
+        log("M2b: crop-type identification skipped (disabled or no complete Rabi/Kharif window in the run)")
+        return None
+    paths = build_season_composites(cfg)
+    fields = gpd.read_file(rd / "fields_crop.gpkg")
+    fid = fields.field_id.values.astype(int)
+    cache = Path(cfg.crop.reference_cache)
+    summary = dict(citation=ct.CITATION, feature_set=cfg.crop.croptype_feature_set, seasons=[])
+    for season, year in seasons:
+        key = f"{season}{year}"
+        start, end = ct.season_window(season, year)
+        z = np.load(paths[key])
+        assert np.array_equal(z["fid"], fid), "fields changed since the composites were built"
+        X, counts, months = z["X"], z["counts"], list(z["months"])
+        Xf, n_obs_months = _fill_months(X, counts)
+        model = ct.get_model(cache, season, cfg.crop.croptype_feature_set, cfg.aoi.district, log=log)
+        ok = n_obs_months >= 4
+        pred = pd.DataFrame({"field_id": fid, "months_observed": n_obs_months})
+        res = model.predict(np.nan_to_num(Xf[ok]))
+        res.index = np.where(ok)[0]
+        pred = pred.join(res)
+        pred.loc[~ok, "status"] = "no_data"
+        for t in range(Xf.shape[1]):
+            pred[f"NDVI_m{t}"] = Xf[:, t, ct.IDX["NDVI"]]
+        chl = ct.chlorophyll_indices({b: Xf[:, :, ct.IDX[b]] for b in ("B3", "B4", "B5", "B6", "B7", "B8", "B8A")})
+        for t in range(Xf.shape[1]):
+            pred[f"CIre_m{t}"] = chl["CIre"][:, t]
+        pred.to_parquet(rd / f"croptype_{key}.parquet")
+
+        acres = fields.set_index("field_id")["acres"].reindex(fid).values
+        pred["acres"] = acres
+        mapped = pred[pred.status == "ok"].groupby("crop")["acres"].agg(["sum", "size"])
+        by_status = pred.groupby("status")["acres"].agg(["sum", "size"])
+        rep = {k: v for k, v in model.report.items()}
+        abl = cache / "models" / f"ablation_{season}.csv"
+        if abl.exists():
+            rep["ablation"] = pd.read_csv(abl).to_dict(orient="records")
+        bench = cache / "models" / f"benchmark_{season}.csv"
+        if bench.exists():
+            rep["benchmark"] = pd.read_csv(bench).to_dict(orient="records")
+        summary["seasons"].append(dict(
+            key=key, season=season, year=year, name=ct.season_name(season, year), start=start, end=end,
+            months=[str(m) for m in months], classes=model.classes,
+            mapped_acres={k: float(v) for k, v in mapped["sum"].items()},
+            mapped_fields={k: int(v) for k, v in mapped["size"].items()},
+            status_acres={k: float(v) for k, v in by_status["sum"].items()},
+            status_fields={k: int(v) for k, v in by_status["size"].items()},
+            conformal_threshold=model.conformal_thr, fallow_peak_ndvi=model.fallow_ndvi, model=rep))
+        log(f"M2b: {ct.season_name(season, year)} mapped acres " +
+            ", ".join(f"{k} {v:.0f}" for k, v in mapped["sum"].sort_values(ascending=False).items()) +
+            " | " + ", ".join(f"{k} {int(v)} fields" for k, v in by_status["size"].items()))
+        fields[f"{key}_crop"] = fields.field_id.map(pred.set_index("field_id")["crop"])
+        fields[f"{key}_confidence"] = fields.field_id.map(pred.set_index("field_id")["confidence"])
+        fields[f"{key}_status"] = fields.field_id.map(pred.set_index("field_id")["status"])
+
+    map_key = cfg.crop.map_season or summary["seasons"][-1]["key"]
+    summary["map_season"] = map_key
+    if f"{map_key}_crop" in fields:
+        crop = pd.Series(np.where(fields[f"{map_key}_status"] == "ok", fields[f"{map_key}_crop"],
+                                  "Other or not cropped"), index=fields.index)
+        # every stratum costs >= 30 field checks, so crops with a tiny mapped area join "Other"
+        share = fields.groupby(crop)["acres"].sum() / fields["acres"].sum()
+        small = [c for c, v in share.items() if v < cfg.crop.min_stratum_share and c != "Other or not cropped"]
+        fields["predicted_crop"] = crop.where(~crop.isin(small), "Other or not cropped")
+        log(f"M2b: acreage strata will follow the {map_key} crop map"
+            + (f" ({', '.join(small)} < {cfg.crop.min_stratum_share:.0%} of area -> 'Other or not cropped')"
+               if small else ""))
+    fields.to_file(rd / "fields_crop.gpkg", driver="GPKG")
+    (rd / "croptype.json").write_text(json.dumps(summary, indent=2, default=float))
+    return summary
+
+
 # ----------------------------------------------------------------------------- module 3
 def strata_for(cfg: RunConfig, fields: gpd.GeoDataFrame) -> tuple[dict, dict]:
     """Strata covering the WHOLE AOI: map classes of fields + 'non_field' remainder."""
@@ -233,7 +378,7 @@ def stage_estimate(cfg: RunConfig, reference_csv: str):
     return est
 
 
-STAGES = ["ingest", "boundaries", "crop", "sample"]
+STAGES = ["ingest", "boundaries", "crop", "croptype", "sample"]
 
 
 def main(argv=None):
@@ -246,6 +391,13 @@ def main(argv=None):
     cfg = load_config(a.config)
     cfg.run_dir.mkdir(parents=True, exist_ok=True)
     (cfg.run_dir / "config_used.json").write_text(json.dumps(cfg.to_dict(), indent=2))
+    from .data.sentinel2 import keep_awake
+
+    with keep_awake():
+        _run_stages(cfg, a)
+
+
+def _run_stages(cfg, a):
     for st in a.stages:
         log(f"===== stage: {st} =====")
         if st == "ingest":
@@ -254,6 +406,8 @@ def main(argv=None):
             stage_boundaries(cfg)
         elif st == "crop":
             stage_crop(cfg)
+        elif st == "croptype":
+            stage_croptype(cfg)
         elif st == "sample":
             stage_sample(cfg)
         elif st == "estimate":

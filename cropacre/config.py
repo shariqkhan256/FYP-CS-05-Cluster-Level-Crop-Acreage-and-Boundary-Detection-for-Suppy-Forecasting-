@@ -14,6 +14,7 @@ class AOIConfig:
     name: str
     bbox: list[float]  # [min_lon, min_lat, max_lon, max_lat] (WGS84)
     description: str = ""
+    district: Optional[str] = None  # survey district the AOI lies in (crop-type local accuracy check)
 
 
 @dataclass
@@ -53,6 +54,13 @@ class CropConfig:
     regular_step_days: int = 10
     n_clusters: Optional[int] = None  # None -> chosen by silhouette
     spatial_block_m: float = 1000.0
+    # crop-type identification (cropacre.crop.croptype), trained on the ADB/Ali et al. 2026 survey
+    croptype: bool = True
+    croptype_seasons: Optional[list[str]] = None  # e.g. ["rabi:2026", "kharif:2026"]; None -> from season dates
+    croptype_feature_set: str = "chlorophyll"     # broadband | rededge | chlorophyll
+    map_season: Optional[str] = None              # season whose crop map defines the acreage strata
+    min_stratum_share: float = 0.03               # crops below this share of mapped area join "Other" stratum
+    reference_cache: str = "data_cache"
 
 
 @dataclass

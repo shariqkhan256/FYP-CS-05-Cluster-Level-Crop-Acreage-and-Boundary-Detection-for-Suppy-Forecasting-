@@ -43,13 +43,14 @@ with st.sidebar:
             st.markdown("**Run**")
             st.caption(f":material/calendar_month: {meta.get('start', '?')} → {meta.get('end', '?')}  \n"
                        f":material/satellite_alt: Sentinel-2 L2A, {len(meta.get('dates', []))} clear dates  \n"
+                       f":material/update: latest image {(meta.get('dates') or ['?'])[-1]}  \n"
                        f":material/crop_free: {meta.get('grid', {}).get('width', '?')} × "
                        f"{meta.get('grid', {}).get('height', '?')} px at 10 m")
         steps = [
             ("Satellite data", (rd / "s2_cube.npz").exists()),
             ("Field boundaries", (rd / "fields.gpkg").exists()),
             ("Crop groups", (rd / "fields_crop.gpkg").exists()),
-            ("Crop classifier", bool(crop.get("supervised"))),
+            ("Crop types", (rd / "croptype.json").exists() or bool(crop.get("supervised"))),
             ("Field-check sample", (rd / "reference_sample.csv").exists()),
             ("Adjusted acreage", (rd / "acreage_estimate.json").exists()),
         ]
