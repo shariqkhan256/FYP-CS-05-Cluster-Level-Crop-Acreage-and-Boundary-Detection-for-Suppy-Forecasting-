@@ -8,6 +8,7 @@ aoi:
   name: demo_mianwali_2025
   bbox: [71.4847, 32.6366, 71.5381, 32.6816]   # min_lon, min_lat, max_lon, max_lat
   description: Irrigated cropland east of the Indus, Mianwali district (demo AOI)
+  district: Mianwali         # for the leave-district-out accuracy check of the crop-type model
 
 season:
   start: "2025-01-01"
@@ -31,6 +32,7 @@ crop:
   use_aef: true
   aef_year: 2025
   regular_step_days: 10
+  croptype: true            # crop types from the ADB survey model (Rabi: Oct-Apr, Kharif: May-Nov)
 
 supply:                       # all values to be supplied by VGreen - nothing assumed
   crop_name: null

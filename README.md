@@ -3,12 +3,12 @@
 FYP CS-05, Namal University, with industry partner **VGreen**. This is a working prototype that turns free satellite imagery into:
 
 1. **Field boundaries** with verified acreage (Module 1).
-2. **Crop identification** from NDVI and red-edge **chlorophyll** time-series, plus AlphaEarth embeddings (Module 2).
+2. **Crop identification**: crop type for every field, Rabi and Kharif, from a model trained on **85,618 ground-surveyed fields** of the Asian Development Bank crop-type survey of Pakistan (Ali et al. 2026, Mianwali included). It uses Sentinel-2 greenness, red-edge **chlorophyll** and moisture signatures, and gives calibrated uncertainty (Module 2).
 3. **Error-adjusted cluster acreage with a 95 % confidence interval** and a **supply signal** (Module 3).
 
 All of this is shown on a dashboard built for VGreen's procurement and planning teams.
 
-The literature study and the evidence behind every design choice are in **[docs/research/RESEARCH_ANALYSIS.md](docs/research/RESEARCH_ANALYSIS.md)**. Measured results on real data are in **[docs/research/DEMO_RESULTS.md](docs/research/DEMO_RESULTS.md)**.
+The literature study and the evidence behind every design choice are in **[docs/research/RESEARCH_ANALYSIS.md](docs/research/RESEARCH_ANALYSIS.md)**, and the crop-identification study is in **[docs/research/CROP_IDENTIFICATION.md](docs/research/CROP_IDENTIFICATION.md)**. Measured results on real data are in **[docs/research/DEMO_RESULTS.md](docs/research/DEMO_RESULTS.md)**.
 
 ## Architecture
 
@@ -23,10 +23,13 @@ The literature study and the evidence behind every design choice are in **[docs/
           → NDVI-profile region merging → polygons → area ×3 (geodesic/UTM/raster)  │
             │                                                                       ▼
  Module 2 crop id: pure-pixel zonal stats of 11 indices → despike → 10-day grid → Savitzky-Golay
-          → phenology → (a) clustering (no labels)  (b) RF / LightGBM + spatial CV + chlorophyll ablation
+          → phenology → growth-pattern groups (clustering)
+ Module 2b crop types: monthly S2 composites (same recipe as the survey) → per-field mean/sd
+          → LightGBM trained on the ADB Pakistan survey (district-held-out CV, leave-Mianwali-out)
+          → crop + probability + 90 % prediction set + "unfamiliar" / "not cropped" flags
             │
             ▼
- Module 3 acreage: strata (map classes + non-field) → stratified random reference sample (field sheet)
+ Module 3 acreage: strata (crop map + non-field) → stratified random reference sample (field sheet)
           → VGreen field checks → Olofsson (2014) estimator → acres ± 95 % CI → harvest curve × yield range
             │
             ▼
@@ -42,7 +45,10 @@ pip install -r requirements.txt
 python -m cropacre.pipeline --config configs/demo_mianwali.yaml
 
 # 2. open the dashboard
-streamlit run app/streamlit_app.py
+python -m streamlit run app/streamlit_app.py
+
+# crop-type model evaluation: benchmark vs published models + chlorophyll ablation (~40 min CPU)
+python scripts/croptype_evaluate.py
 
 # 3. after VGreen staff fill reference_crop in runs/<aoi>/reference_sample.csv
 python -m cropacre.pipeline --config configs/demo_mianwali.yaml --stages estimate \
@@ -81,6 +87,8 @@ cropacre/
   crop/features.py       per-field time series + phenology (+ AEF)
   crop/classify.py       RF / LightGBM, spatial CV, feature ablation, importance
   crop/cluster.py        unsupervised crop groups
+  crop/croptype.py       crop-type model: survey data, features, LightGBM, conformal sets, open-set flags
+  data/composites.py     monthly Sentinel-2 median composites (survey recipe) and per-field stats
   acreage/estimator.py   Olofsson et al. (2014) stratified estimator
   acreage/sampling.py    sample size, allocation, field sheet
   acreage/supply.py      harvest curve and supply projection
@@ -97,3 +105,4 @@ tests/                   unit tests (synthetic scenes + published worked example
 - **FTW global data:** CC-BY.
 - **AlphaEarth Foundations Satellite Embedding:** CC-BY-4.0. Attribution: "The AlphaEarth Foundations Satellite Embedding dataset is produced by Google and Google DeepMind."
 - **Basemap tiles:** © CARTO, © OpenStreetMap contributors.
+- **Crop-type ground truth:** Ali, Fraz, Ullah & Zafar (2026), Zenodo 10.5281/zenodo.22806699, CC-BY-4.0; source survey: Asian Development Bank crop-type survey of Pakistan. Downloaded automatically into `data_cache/` on first use.

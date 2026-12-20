@@ -27,6 +27,15 @@ from scipy.signal import find_peaks
 # Validated categorical order (light-mode steps; see app/.streamlit/config.toml for dark).
 GROUP_COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
 UNASSIGNED = "#9aa0a6"
+# Fixed colour per crop (never by rank), from the validated palette. Within one season every crop
+# has its own slot; slots are shared only by crops that never occur in the same season
+# (Barseem/Jantar, Rapeseed Mustard/Sesame).
+CROP_COLORS = {
+    "Wheat": "#f2a600", "Rapeseed Mustard": "#6a4ce2", "Barseem": "#00b894", "Maize": "#f47230",
+    "Sugarcane": "#008a17", "Rice": "#257de0", "Cotton": "#ee7fac", "Sorghum": "#ec4647",
+    "Jantar": "#00b894", "Sesame (Til)": "#6a4ce2",
+}
+STATUS_COLORS = {"Unfamiliar crop": "#7d848c", "Not cropped": "#d9dcdf", "Too cloudy": "#b9bec4"}
 MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 LETTERS = "ABCDEFGHIJKLMNOP"
 # One-hue sequential ramps (light -> dark).

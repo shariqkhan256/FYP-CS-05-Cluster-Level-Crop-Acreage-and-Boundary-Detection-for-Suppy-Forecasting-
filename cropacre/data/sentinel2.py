@@ -60,7 +60,32 @@ GDAL_ENV = dict(
     GDAL_HTTP_MERGE_CONSECUTIVE_RANGES="YES",
     GDAL_HTTP_MULTIPLEX="YES",
     GDAL_HTTP_VERSION="2",
+    GDAL_HTTP_TIMEOUT="90",         # a connection that dies (e.g. the PC sleeps) fails and is retried
+    GDAL_HTTP_CONNECTTIMEOUT="30",
 )
+
+
+class keep_awake:
+    """Ask Windows not to sleep while a long download/training runs (per-process request via
+    SetThreadExecutionState; no power settings are changed). No-op on other systems."""
+
+    def __enter__(self):
+        try:
+            import ctypes
+
+            ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001)  # CONTINUOUS | SYSTEM_REQUIRED
+        except Exception:
+            pass
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            import ctypes
+
+            ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)
+        except Exception:
+            pass
+        return False
 
 
 @dataclass

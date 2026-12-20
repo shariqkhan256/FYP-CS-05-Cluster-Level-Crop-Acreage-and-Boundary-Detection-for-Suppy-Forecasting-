@@ -14,11 +14,11 @@ Rule followed throughout: **nothing is assumed**. Every design choice below cite
 | Crop identification vs boundary identification: which is needed? (Co-supervisor 01, Industry 02) | §2 |
 | Review studies: datasets, problems, methods, results (Co-supervisor 02) | §3–§6 and the reference list |
 | Use drone images from juniors (Co-supervisor 02, Industry 02) | §3.4: used as the *reference* to calibrate and validate boundaries |
-| NDVI, chlorophyll, Sentinel-2 bands (Co-supervisor 04) | §5 |
+| NDVI, chlorophyll, Sentinel-2 bands (Co-supervisor 04) | §5 and CROP_IDENTIFICATION.md §5 (measured ablation) |
 | Clustering for boundary detection (Co-supervisor 04) | §4.3: SLIC / Felzenszwalb superpixels and profile-based region merging are implemented and compared |
 | Raster area must be cross-checked; are the acres correct? (Co-supervisor 04) | §4.5: three independent area measurements per field |
 | Sentinel-1 and Sentinel-2 (Industry 02) | §3.1 |
-| Historical data, ground truth (Industry 01/02) | §3.3, §6 |
+| Historical data, ground truth (Industry 01/02) | §3.3, §6; public ADB crop-type survey: CROP_IDENTIFICATION.md §2 |
 | Gemini API / Google AI Studio (Co-supervisor 03) | §8 |
 
 ## 2. Crop identification or boundary identification?
@@ -112,6 +112,14 @@ Every field area is measured three independent ways:
 Units are acre (4046.856 m²) and Punjab revenue units (1 acre = 8 kanal = 160 marla). Confirm with VGreen which unit their staff use. If VGreen has surveyed plot areas, `compare_with_reference` reports the error per plot.
 
 ## 5. Module 2: crop identification with NDVI and chlorophyll (red-edge) indices
+
+> **Update: crop types are now identified without waiting for VGreen labels.** A model trained
+> on 85,618 ground-surveyed fields of the Asian Development Bank crop-type survey of Pakistan
+> (released by Ali et al. 2026; Mianwali included) maps Rabi and Kharif crops for every field.
+> It is evaluated on held-out districts and on Mianwali's own survey fields, gives calibrated
+> prediction sets, and flags crops the survey doesn't cover. The full study is in
+> **docs/research/CROP_IDENTIFICATION.md**. The clustering below remains as the
+> "Growth-pattern groups" view.
 
 ### 5.1 Physics
 

@@ -50,7 +50,7 @@ with st.sidebar:
             ("Satellite data", (rd / "s2_cube.npz").exists()),
             ("Field boundaries", (rd / "fields.gpkg").exists()),
             ("Crop groups", (rd / "fields_crop.gpkg").exists()),
-            ("Crop classifier", bool(crop.get("supervised"))),
+            ("Crop types", (rd / "croptype.json").exists() or bool(crop.get("supervised"))),
             ("Field-check sample", (rd / "reference_sample.csv").exists()),
             ("Adjusted acreage", (rd / "acreage_estimate.json").exists()),
         ]
