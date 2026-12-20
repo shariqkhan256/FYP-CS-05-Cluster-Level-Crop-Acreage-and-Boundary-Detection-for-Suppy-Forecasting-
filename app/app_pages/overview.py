@@ -1,4 +1,5 @@
 import altair as alt
+import pandas as pd
 import streamlit as st
 
 from common import crop_bundle, load_table, mtime, require_run, run_files
@@ -16,6 +17,10 @@ with st.container(horizontal=True, vertical_alignment="center"):
     st.caption(f":material/location_on: {aoi.get('description', rd.name)}")
     st.badge(f"Season {meta['start'][:4]}", icon=":material/calendar_month:", color="green")
     st.badge(f"{len(meta['dates'])} clear Sentinel-2 dates", icon=":material/satellite_alt:", color="blue")
+    latest = pd.Timestamp(meta["dates"][-1])
+    st.badge(f"Latest image {latest:%d %b %Y}", icon=":material/update:", color="violet",
+             help="Newest cloud-free Sentinel-2 acquisition in this run. Sentinel-2 revisits every ~5 days; "
+                  "re-run the pipeline with a later season end date to bring in newer images.")
     if not cfg.get("crop", {}).get("target_crop"):
         st.badge("Demo area, awaiting VGreen pilot", icon=":material/science:", color="orange")
 

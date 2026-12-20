@@ -63,6 +63,9 @@ def stage_ingest(cfg: RunConfig):
                 np.savez_compressed(rd / "aef.npz", aef=aef.astype(np.float16))
                 log(f"ingest: AlphaEarth {cfg.crop.aef_year} embeddings, valid share "
                     f"{np.isfinite(aef[0]).mean():.3f}")
+            else:
+                log(f"ingest: AlphaEarth {cfg.crop.aef_year} layer not published for this area yet "
+                    "(annual layers appear after the year ends) - continuing with spectral features only")
         except Exception as exc:
             log(f"ingest: AlphaEarth unavailable ({exc})")
     return data

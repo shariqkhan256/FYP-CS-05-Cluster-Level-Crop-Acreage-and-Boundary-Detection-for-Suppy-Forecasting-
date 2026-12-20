@@ -285,7 +285,7 @@ def describe_groups(fields: pd.DataFrame, series: pd.DataFrame, col: str = "clus
         if max(r, k) < 0.40:
             pattern = "Low vegetation (fallow, orchard or sparse crop)"
         elif r >= 0.40 and k >= 0.40:
-            pattern = "Double-cropped: rabi + kharif"
+            pattern = "Double-cropped, " + ("rabi-dominant" if r >= k else "kharif-dominant")
         elif r >= k:
             pattern = "Rabi crop" + (", light kharif" if k >= 0.30 else "")
         else:
@@ -317,8 +317,10 @@ def crop_calendar(fields: pd.DataFrame, series: pd.DataFrame, desc: pd.DataFrame
         for i in pk - 1:
             if v[i] < 0.30:
                 continue
-            lo_l = v[:i + 1].min() if i > 0 else v[i]
-            lo_r = v[i:].min()
+            # Baseline = the season's bare-soil level (global minimum of the curve), not the local
+            # minimum: a rabi crop sown the previous autumn is already green on 1 January, and the
+            # local minimum would then start its window weeks too late.
+            lo_l = lo_r = float(v.min())
             thr_l, thr_r = lo_l + 0.5 * (v[i] - lo_l), lo_r + 0.5 * (v[i] - lo_r)
             a = i
             while a > 0 and v[a - 1] >= thr_l:
@@ -345,6 +347,8 @@ def profile_chart(fields: pd.DataFrame, series: pd.DataFrame, desc: pd.DataFrame
     prof["lo"], prof["hi"] = prof["mean"] - prof["std"], prof["mean"] + prof["std"]
     color = alt.Color("label:N", scale=group_scale(desc), title=None, legend=alt.Legend(orient="top"))
     x = alt.X("date:T", title=None, axis=alt.Axis(format="%b", tickCount="month", grid=False))
+    color = alt.Color("label:N", scale=group_scale(desc), title=None,
+                      legend=alt.Legend(orient="top", symbolType="stroke", symbolStrokeWidth=3, symbolOpacity=1))
     band = alt.Chart(prof).mark_area(opacity=0.14).encode(x=x, y="lo:Q", y2="hi:Q", color=color)
     hover = alt.selection_point(fields=["date"], nearest=True, on="pointerover", empty=False, clear="pointerout")
     line = alt.Chart(prof).mark_line(strokeWidth=2.2).encode(
@@ -355,7 +359,7 @@ def profile_chart(fields: pd.DataFrame, series: pd.DataFrame, desc: pd.DataFrame
                  alt.Tooltip("date:T", format="%d %b %Y", title="Date"),
                  alt.Tooltip("mean:Q", format=".2f", title=f"Mean {index}")]).add_params(hover)
     rule = alt.Chart(prof).mark_rule(color="#888", strokeDash=[3, 3]).encode(x="date:T").transform_filter(hover)
-    layers = [band, line, rule, pts]
+    layers = [line, band, rule, pts]  # line first: the merged legend takes its symbol from the line
     if highlight_month:
         year = prof["date"].min().year
         span = pd.DataFrame({"a": [pd.Timestamp(year, highlight_month, 1)],
@@ -369,16 +373,18 @@ def calendar_chart(cal: pd.DataFrame, desc: pd.DataFrame, height: int | None = N
         return alt.Chart(pd.DataFrame()).mark_text()
     color = alt.Color("label:N", scale=group_scale(desc), legend=None)
     y = alt.Y("label:N", title=None, sort=desc["label"].tolist(), axis=alt.Axis(labelFontWeight="bold"))
-    x = alt.X("start:T", title=None, axis=alt.Axis(format="%b", tickCount="month", gridOpacity=0.4))
+    year = int(pd.Timestamp(cal["peak"].min()).year)
+    x = alt.X("start:T", title=None, axis=alt.Axis(format="%b", tickCount="month", gridOpacity=0.4),
+              scale=alt.Scale(domain=[f"{year}-01-01", f"{year}-12-31"]))
     tip = [alt.Tooltip("label:N", title="Group"), alt.Tooltip("season:N", title="Season"),
            alt.Tooltip("start:T", format="%d %b", title="Green-up"),
            alt.Tooltip("peak:T", format="%d %b", title="Peak"), alt.Tooltip("end:T", format="%d %b", title="Harvest / senescence"),
            alt.Tooltip("peak_ndvi:Q", format=".2f", title="Peak NDVI")]
-    bars = alt.Chart(cal).mark_bar(height=16, cornerRadius=4).encode(
+    bars = alt.Chart(cal).mark_bar(height=20, cornerRadius=4).encode(
         x=x, x2="end:T", y=y, color=color, opacity=alt.Opacity("peak_ndvi:Q", scale=alt.Scale(domain=[0.3, 0.8], range=[0.45, 1]), legend=None),
         tooltip=tip)
     peak = alt.Chart(cal).mark_point(shape="diamond", filled=True, size=90, color="white",
                                      stroke="#333", strokeWidth=1).encode(x="peak:T", y=y, tooltip=tip)
     txt = alt.Chart(cal).mark_text(align="left", dx=6, dy=-14, fontSize=11, color="#555").encode(
         x="start:T", y=y, text="season:N")
-    return alt.layer(bars, peak, txt).properties(height=height or 60 + 46 * cal["label"].nunique())
+    return alt.layer(bars, peak, txt).properties(height=height or 70 + 56 * cal["label"].nunique())

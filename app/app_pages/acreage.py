@@ -186,9 +186,10 @@ with st.container(border=True):
         long["kind"] = long["kind"].map({"mapped_acres": "Map count", "adjusted_acres": "Adjusted (with 95 % CI)"})
         y = alt.Y("class_name:N", title=None, axis=alt.Axis(labelFontWeight="bold"))
         bars = alt.Chart(long).mark_bar(cornerRadiusEnd=4, height=14).encode(
-            x=alt.X("acres:Q", title=f"Acres{tag}", axis=alt.Axis(gridOpacity=0.4)), y=y, yOffset="kind:N",
-            color=alt.Color("kind:N", title=None, scale=alt.Scale(range=["#9dc8f7", "#257de0"]),
-                            legend=alt.Legend(orient="top")),
+            x=alt.X("acres:Q", title=f"Acres{tag}", axis=alt.Axis(gridOpacity=0.4)), y=y, yOffset=alt.YOffset("kind:N", sort=["Map count", "Adjusted (with 95 % CI)"]),
+            color=alt.Color("kind:N", title=None, legend=alt.Legend(orient="top"),
+                            scale=alt.Scale(domain=["Map count", "Adjusted (with 95 % CI)"],
+                                            range=["#9dc8f7", "#1b64be"])),
             tooltip=[alt.Tooltip("class_name:N", title="Class"), alt.Tooltip("kind:N", title=""),
                      alt.Tooltip("acres:Q", format=",.0f")])
         err = alt.Chart(summ).mark_errorbar(ticks=True, thickness=2, color="#14201A").encode(

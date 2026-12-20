@@ -43,6 +43,7 @@ with st.sidebar:
             st.markdown("**Run**")
             st.caption(f":material/calendar_month: {meta.get('start', '?')} → {meta.get('end', '?')}  \n"
                        f":material/satellite_alt: Sentinel-2 L2A, {len(meta.get('dates', []))} clear dates  \n"
+                       f":material/update: latest image {(meta.get('dates') or ['?'])[-1]}  \n"
                        f":material/crop_free: {meta.get('grid', {}).get('width', '?')} × "
                        f"{meta.get('grid', {}).get('height', '?')} px at 10 m")
         steps = [

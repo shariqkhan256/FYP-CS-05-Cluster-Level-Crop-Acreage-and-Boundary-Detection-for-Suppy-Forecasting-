@@ -58,14 +58,17 @@ if sup and "predicted_crop" in fields:
 
 left, right = st.columns([3, 1.35], gap="medium")
 map_key = f"c_map_{color_col}_{len(desc)}"
+# A map click fills the field box (Streamlit's pydeck selection stops reporting clicks once a map holds
+# more than ~1,000 objects, so the searchable box is the dependable way to pick a field).
 picked = selected_field(st.session_state.get(map_key))
-if picked is not None:
-    st.session_state.c_sel_field = picked
+if picked is not None and picked != st.session_state.get("c_last_pick"):
+    st.session_state.c_last_pick = picked
+    st.session_state.c_field_box = picked
 with left, st.container(border=True):
     st.subheader("Crop map", anchor=False)
     field_map(rd, fields=fields, fill=fill_by_category(fields, color_col, colors),
               background=sp and sp["rgb_year"], height=540, key=map_key, selectable=True,
-              highlight=st.session_state.get("c_sel_field"),
+              highlight=st.session_state.get("c_field_box"),
               tooltip={"Field": "field_id", "Group": "label", "Pattern": "pattern", "Acres": "acres",
                        "Green-up": "NDVI_sos_date", "Peak": "NDVI_peak_date"},
               alt="Fields coloured by crop group")
@@ -73,11 +76,12 @@ with left, st.container(border=True):
     legend([(f"{k} · {patt[k]}" if k in patt else k, v) for k, v in colors.items()])
 
 with right, st.container(border=True, height="stretch"):
-    fid = st.session_state.get("c_sel_field")
-    if fid is None or fid not in set(fields.field_id):
+    fid = st.selectbox("Field #", sorted(fields.field_id.astype(int).tolist()), index=None, key="c_field_box",
+                       placeholder="Type or pick a field number", help="Hover the map to see a field's number.")
+    if fid is None:
         st.subheader("Field inspector", anchor=False)
-        st.caption(":material/touch_app: Click a field on the map to see its growth and chlorophyll curves "
-                   "against its group's average.")
+        st.caption(":material/touch_app: Hover a field on the map to see its number and growth dates, then enter it "
+                   "above to compare its greenness and chlorophyll curves with its group's average.")
     else:
         f = fields[fields.field_id == fid].iloc[0]
         st.subheader(f"Field #{fid}", anchor=False)
