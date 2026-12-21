@@ -104,6 +104,33 @@ def crop_bundle(rd: Path):
     if not p.exists():
         return None
     res = load_json(str(rd / "crop_results.json"), mtime(rd / "crop_results.json")) or {}
-    k = st.session_state.get("k_groups")
+    k = st.session_state.get("k_chosen")
     k_default = int(res.get("clustering", {}).get("k", 0)) or None
     return _crop_bundle(str(rd), mtime(p), None if (k is None or k == k_default) else int(k))
+
+
+def pipeline_steps(rd: Path) -> list[tuple[str, bool]]:
+    """Which pipeline outputs exist for this run (shown on the Method page)."""
+    crop = load_json(str(rd / "crop_results.json"), mtime(rd / "crop_results.json")) or {}
+    return [
+        ("Satellite images", (rd / "s2_cube.npz").exists()),
+        ("Field boundaries", (rd / "fields.gpkg").exists()),
+        ("Growth-pattern groups", (rd / "fields_crop.gpkg").exists()),
+        ("Crop types", (rd / "croptype.json").exists() or bool(crop.get("supervised"))),
+        ("Field-check sample", (rd / "reference_sample.csv").exists()),
+        ("Error-adjusted acreage", (rd / "acreage_estimate.json").exists()),
+    ]
+
+
+def k_control(rd: Path):
+    """Crop-groups slider. Its value is copied to a plain session key so it still applies on pages
+    where the slider is not shown (Streamlit drops a widget's state when the widget is not rendered)."""
+    res = load_json(str(rd / "crop_results.json"), mtime(rd / "crop_results.json")) or {}
+    k_default = int(res.get("clustering", {}).get("k", 2))
+    st.session_state.setdefault("k_chosen", k_default)
+    st.session_state.k_slider = st.session_state.k_chosen
+    st.slider("Number of groups", 2, 8, key="k_slider",
+              on_change=lambda: st.session_state.update(k_chosen=st.session_state.k_slider),
+              help=f"Fields are grouped by the shape of their growth curve. The statistical default is "
+                   f"{k_default} groups (best silhouette score); more groups split patterns further, for "
+                   "example early against late sowing. Applies to every page.")

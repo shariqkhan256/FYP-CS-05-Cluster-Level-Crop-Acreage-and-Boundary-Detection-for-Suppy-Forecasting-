@@ -1,9 +1,17 @@
-"""Map and chart building blocks shared by the dashboard pages.
+"""Design tokens, map and chart building blocks shared by the dashboard pages.
+
+Design system "Field ledger" (docs/design/DESIGN_SYSTEM.md). Three token layers:
+- PRIMITIVE: raw named colours (never used directly by pages);
+- TOKENS: semantic roles (ink, muted, surface, primary, status...) - pages and charts use these;
+- component helpers below (note, answer, legend, ranked_bars, field_map) apply them the same way on
+  every page.
+app/.streamlit/config.toml carries the same semantic values for Streamlit's own widgets.
 
 Colour rules (dataviz method):
-- crop groups are categorical: fixed hue order (GROUP_COLORS), the same hue for a group on every map
-  and chart, never re-cycled; identity is also given by the group letter in legends and tooltips.
-- magnitudes (NDVI, field size, boundary strength) use one-hue sequential ramps, light -> dark.
+- crops and crop groups are categorical: one fixed hue each (CROP_COLORS, GROUP_COLORS), the same
+  on every map and chart, never assigned by rank; identity is always also given by a text label;
+- magnitudes (NDVI, field size, confidence) use one-hue sequential ramps, light -> dark;
+- status colours (not cropped, unfamiliar, too cloudy) are reserved and never reused for a crop.
 """
 
 from __future__ import annotations
@@ -24,9 +32,44 @@ from PIL import Image
 from pyproj import Transformer
 from scipy.signal import find_peaks
 
-# Validated categorical order (light-mode steps; see app/.streamlit/config.toml for dark).
+# ============================================================================ tokens
+PRIMITIVE = {
+    "paper": "#FFFFFF",
+    "sage-100": "#EEF2EC", "sage-200": "#DCE3DA", "sage-300": "#C5CFC3",
+    "loam-900": "#1B2A22", "loam-700": "#4F5B54", "loam-500": "#7A857E",
+    "canal-700": "#1F6B3A", "canal-100": "#E3EFE6",
+    "gold-700": "#8A5A00", "gold-100": "#F8EDD6",
+    "soil-400": "#9C8F7A", "stone-500": "#6B7280", "cloud-300": "#C3C9CF",
+}
+P = PRIMITIVE
+TOKENS = {
+    # text
+    "ink": P["loam-900"],          # body text, values           14.99:1 on paper
+    "muted": P["loam-700"],        # notes, axis labels, legends  7.10:1 on paper, 6.27:1 on sage
+    "faint": P["loam-500"],        # rules and secondary marks only (never text)
+    "quiet": P["sage-300"],        # unselected bars beside a highlighted one (always value-labelled)
+    # surfaces
+    "surface": P["paper"],
+    "surface-alt": P["sage-100"],  # sidebar, table headers
+    "border": P["sage-200"],
+    "grid": P["sage-200"],
+    # brand
+    "primary": P["canal-700"],     # actions, selected month, "this project"  6.52:1
+    "primary-soft": P["canal-100"],
+    "accent": P["gold-700"],       # simulated / waiting states  5.93:1
+    # map
+    "outline": "#FFFFFF",          # field outlines over imagery
+    "selected": "#FFFFFF",         # selected field: white line on an ink halo (visible on every crop colour)
+    "selected-halo": P["loam-900"],
+}
+# Spacing scale for st.container / st.columns gaps, and the one card style.
+SPACE = {"tight": "small", "block": "medium", "section": "large"}
+CARD = {"border": True}            # the only card style: 1 px sage-200 border, 10 px radius (config.toml)
+MAP_HEIGHT = {"hero": 520, "page": 500, "compact": 380}
+
+# Validated categorical order (dataviz reference palette, light-mode steps).
 GROUP_COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
-UNASSIGNED = "#9aa0a6"
+UNASSIGNED = P["cloud-300"]
 # Fixed colour per crop (never by rank), from the validated palette. Within one season every crop
 # has its own slot; slots are shared only by crops that never occur in the same season
 # (Barseem/Jantar, Rapeseed Mustard/Sesame).
@@ -35,7 +78,11 @@ CROP_COLORS = {
     "Sugarcane": "#008a17", "Rice": "#257de0", "Cotton": "#ee7fac", "Sorghum": "#ec4647",
     "Jantar": "#00b894", "Sesame (Til)": "#6a4ce2",
 }
-STATUS_COLORS = {"Unfamiliar crop": "#7d848c", "Not cropped": "#d9dcdf", "Too cloudy": "#b9bec4"}
+# Reserved status colours: soil for bare fields, stone for "not a surveyed crop", cloud for no data.
+STATUS_COLORS = {"Unfamiliar crop": P["stone-500"], "Not cropped": P["soil-400"], "Too cloudy": P["cloud-300"]}
+OTHER_LABEL = "Other or not cropped"
+OTHER_COLOR = P["soil-400"]
+OUTSIDE_COLOR = P["sage-300"]      # "Outside fields" sample class (points over imagery, ringed in white)
 MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 LETTERS = "ABCDEFGHIJKLMNOP"
 # One-hue sequential ramps (light -> dark).
@@ -43,6 +90,33 @@ GREENS = ["#f7fcf5", "#e5f5e0", "#c7e9c0", "#a1d99b", "#74c476", "#41ab5d", "#23
 BLUES = ["#cce3fd", "#9dc8f7", "#6aabf1", "#338ced", "#257de0", "#2370cd", "#1b64be", "#0f4a96", "#0e3d7e"]
 RABI = {11, 12, 1, 2, 3, 4}  # Punjab winter season (wheat, etc.)
 KHARIF = {5, 6, 7, 8, 9, 10}  # Punjab summer/monsoon season (rice, cotton, sugarcane, etc.)
+
+
+# ----------------------------------------------------------------------------- text components
+def note(text: str):
+    """A one-line 'what this means' note under a chart or block.
+
+    st.caption renders at 60 % opacity (4.46:1 on white, below WCAG AA), so notes use small markdown in the
+    theme's gray text token instead (grayTextColor = muted, 7.1:1 on paper, 6.27:1 on sage)."""
+    st.markdown(f":small[:gray[{text}]]")
+
+
+def answer(headline: str, facts: list[tuple[str, str]] | None = None):
+    """Page opener: the answer as a plain sentence, then the supporting facts as icon + text notes
+    (icon: a Material Symbol name such as "grid_on")."""
+    st.title(headline, anchor=False)
+    if facts:  # one line of text that wraps naturally on a phone; em spaces, not dots, between facts
+        st.markdown(":small[:gray[" + "\u2003\u2003".join(f":material/{icon}: {text}" for icon, text in facts) + "]]")
+
+
+def fmt_date(d) -> str:
+    """'13 Dec 2026' (plain dates for managers; no ISO strings in the UI)."""
+    t = pd.Timestamp(d)
+    return f"{t.day} {t:%b %Y}"
+
+
+def fmt_acres(a: float) -> str:
+    return f"{a:,.0f} acres"
 
 
 # ----------------------------------------------------------------------------- colour utils
@@ -82,6 +156,14 @@ def grid_corners(meta_path: str):
     corners = [list(t.transform(x0, y0)), list(t.transform(x0, y1)), list(t.transform(x1, y1)),
                list(t.transform(x1, y0))]
     return corners, float(np.mean([p[0] for p in corners])), float(np.mean([p[1] for p in corners]))
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def season_image(rd: str, mtime: float) -> str | None:
+    """The season's true-colour composite (rgb.png written by the pipeline) as a data URL. Cheap: maps
+    that only need this background no longer wait for the monthly composites in season_products()."""
+    p = Path(rd) / "rgb.png"
+    return ("data:image/png;base64," + base64.b64encode(p.read_bytes()).decode()) if p.exists() else None
 
 
 @st.cache_data(show_spinner="Building monthly satellite composites (first load only)…", max_entries=4)
@@ -200,17 +282,23 @@ def field_map(rd: Path, *, fields: pd.DataFrame | None, fill: dict | None = None
             auto_highlight=True, highlight_color=[255, 255, 255, 90]))
         if highlight is not None:
             sel = [d for d in data if d["field_id"] == highlight]
-            if sel:
-                layers.append(pdk.Layer("GeoJsonLayer", id="selected", data=sel, stroked=True, filled=False,
-                                        get_line_color=[255, 221, 0, 255], line_width_min_pixels=3))
-        tip = "".join(f"<div><span style='opacity:.7'>{lbl}</span> <b>{{{col}}}</b></div>"
+            if sel:  # ink halo under a white line: visible on every crop colour and on imagery
+                for lid, col, w in (("selected-halo", TOKENS["selected-halo"], 6), ("selected", TOKENS["selected"], 3)):
+                    layers.append(pdk.Layer("GeoJsonLayer", id=lid, data=sel, stroked=True, filled=False,
+                                            get_line_color=hex_rgb(col), line_width_min_pixels=w))
+        tip = "".join(f"<div style='display:flex;gap:10px;justify-content:space-between'>"
+                      f"<span style='color:{TOKENS['muted']}'>{lbl}</span><b>{{{col}}}</b></div>"
                       for lbl, col in tooltip.items())
     else:
         tip = None
     layers += extra_layers or []
     deck = pdk.Deck(layers=layers, map_provider="carto", map_style=pdk.map_styles.CARTO_LIGHT,
                     initial_view_state=pdk.ViewState(latitude=lat, longitude=lon, zoom=zoom),
-                    tooltip={"html": tip, "style": {"fontSize": "12px", "padding": "6px 8px"}} if tip else None)
+                    tooltip={"html": tip, "style": {"fontSize": "13px", "padding": "8px 10px", "backgroundColor": TOKENS["surface"],
+                                                    "color": TOKENS["ink"], "border": f"1px solid {TOKENS['border']}",
+                                                    "borderRadius": "8px", "fontFamily": "'Atkinson Hyperlegible Next', sans-serif",
+                                                    "boxShadow": "0 2px 8px rgba(27,42,34,.15)", "minWidth": "150px"}}
+                    if tip else None)
     if selectable:
         return st.pydeck_chart(deck, height=height, key=key, alt=alt, on_select="rerun",
                                selection_mode="single-object")
@@ -245,23 +333,50 @@ def fill_by_value(fields: pd.DataFrame, col: str, vmin: float, vmax: float, ramp
 
 # ----------------------------------------------------------------------------- legends
 def legend(items: list[tuple[str, str]], title: str | None = None):
-    """Categorical legend: (label, hex colour) chips. Labels carry identity, not colour alone."""
+    """Categorical legend: (label, hex colour) chips. Labels carry identity, never colour alone."""
     chips = "".join(
-        "<span style='display:inline-flex;align-items:center;gap:6px;margin:0 16px 4px 0;font-size:13px'>"
-        f"<span style='width:13px;height:13px;border-radius:3px;background:{c};display:inline-block;"
-        f"box-shadow:0 0 0 1px rgba(0,0,0,.18)'></span>{lbl}</span>" for lbl, c in items)
-    head = f"<span style='font-size:12px;opacity:.7;margin-right:12px'>{title}</span>" if title else ""
-    st.html(f"<div style='line-height:1.7'>{head}{chips}</div>")
+        "<span style='display:inline-flex;align-items:center;gap:6px;margin:0 14px 4px 0;font-size:13px;"
+        f"color:{TOKENS['ink']}'><span style='width:12px;height:12px;border-radius:3px;background:{c};"
+        f"display:inline-block;box-shadow:0 0 0 1px rgba(27,42,34,.25)'></span>{lbl}</span>" for lbl, c in items)
+    head = (f"<span style='font-size:13px;color:{TOKENS['muted']};margin-right:12px'>{title}</span>"
+            if title else "")
+    st.html(f"<div style='line-height:1.8'>{head}{chips}</div>")
 
 
-def ramp_legend(ramp: list[str], vmin: float, vmax: float, label: str, fmt: str = "{:.1f}"):
+def ramp_legend(ramp: list[str], vmin: float, vmax: float, label: str, fmt: str = "{:.1f}",
+                low: str | None = None, high: str | None = None):
+    """Sequential legend; low/high replace the numbers with words ('bare soil' -> 'dense crop')."""
     grad = ", ".join(ramp)
     st.html(
-        "<div style='display:flex;align-items:center;gap:10px;font-size:12px'>"
-        f"<span style='opacity:.7'>{label}</span><span>{fmt.format(vmin)}</span>"
-        f"<span style='flex:0 0 220px;height:10px;border-radius:5px;background:linear-gradient(90deg,{grad});"
-        "box-shadow:0 0 0 1px rgba(0,0,0,.12)'></span>"
-        f"<span>{fmt.format(vmax)}</span></div>")
+        f"<div style='display:flex;align-items:center;gap:10px;font-size:13px;color:{TOKENS['muted']}'>"
+        f"<span>{label}</span><span>{low or fmt.format(vmin)}</span>"
+        f"<span style='flex:0 0 200px;height:10px;border-radius:5px;background:linear-gradient(90deg,{grad});"
+        "box-shadow:0 0 0 1px rgba(27,42,34,.15)'></span>"
+        f"<span>{high or fmt.format(vmax)}</span></div>")
+
+
+def ranked_bars(d: pd.DataFrame, label: str, value: str, colors: dict, *, order: list[str] | None = None,
+                fmt: str = ",.0f", suffix: str = "", height_per_bar: int = 26, xmax: float | None = None,
+                tooltip: list | None = None, alt_text: str = "Ranked bars") -> None:
+    """Horizontal bars, one per category, every bar named and directly labelled (labels are never
+    dropped for lack of room: the chart grows instead)."""
+    order = order or d.sort_values(value, ascending=False)[label].tolist()
+    y = alt.Y(f"{label}:N", sort=order, title=None,
+              axis=alt.Axis(labelLimit=180, labelOverlap=False, labelColor=TOKENS["ink"], labelFontSize=13,
+                            ticks=False, domain=False, labelPadding=8))
+    x = alt.X(f"{value}:Q", title=None, axis=None,
+              scale=alt.Scale(domain=[0, xmax or float(d[value].max()) * 1.18]))
+    bars = alt.Chart(d).mark_bar(cornerRadiusEnd=4, height=max(10, height_per_bar - 10)).encode(
+        x=x, y=y, color=alt.Color(f"{label}:N", scale=alt.Scale(domain=order, range=[colors.get(c, UNASSIGNED)
+                                                                                     for c in order]), legend=None),
+        tooltip=tooltip or [alt.Tooltip(f"{label}:N", title="Crop"), alt.Tooltip(f"{value}:Q", format=fmt)])
+    text = bars.mark_text(align="left", dx=6, fontSize=13).encode(
+        text=alt.Text(f"{value}:Q", format=fmt), color=alt.value(TOKENS["ink"]))
+    chart = (bars + text).properties(height=height_per_bar * len(order) + 8)
+    if suffix:
+        chart = (bars + text.encode(text=alt.Text("_lab:N")).transform_calculate(
+            _lab=f"format(datum['{value}'], '{fmt}') + '{suffix}'")).properties(height=height_per_bar * len(order) + 8)
+    st.altair_chart(chart.configure_view(stroke=None), alt=alt_text)
 
 
 # ----------------------------------------------------------------------------- crop groups

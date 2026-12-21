@@ -10,8 +10,8 @@ import pandas as pd
 import streamlit as st
 
 from common import load_json, load_parquet, load_table, mtime
-from viz import (BLUES, CROP_COLORS, STATUS_COLORS, field_map, fill_by_category, fill_by_value, legend, ramp_legend,
-                 season_products, selected_field)
+from viz import (BLUES, CROP_COLORS, OTHER_COLOR, OTHER_LABEL, STATUS_COLORS, TOKENS, field_map, fill_by_category,
+                 fill_by_value, legend, note, answer, ramp_legend, ranked_bars, season_image, selected_field)
 
 STATUS_LABEL = {"unfamiliar": "Unfamiliar crop", "not_cropped": "Not cropped", "no_data": "Too cloudy"}
 STATUS_HELP = {
@@ -42,315 +42,395 @@ def display_class(row) -> str:
     return row["crop"] if row["status"] == "ok" else STATUS_LABEL.get(row["status"], row["status"])
 
 
+def with_class(pred: pd.DataFrame, fields: pd.DataFrame) -> pd.DataFrame:
+    """Predictions joined to field areas, with the class shown on maps (crop, or the status label)."""
+    P = pred.merge(fields[["field_id", "acres", "kanal"]], on="field_id", how="left")
+    P["class"] = P.apply(display_class, axis=1)
+    return P
+
+
+def acres_by_class(P: pd.DataFrame) -> pd.DataFrame:
+    """Acres and field counts per class: crops by acres (largest first), then the status classes."""
+    by = P.groupby("class").agg(acres=("acres", "sum"), fields=("field_id", "size"))
+    crops = by[by.index.isin(list(CROP_COLORS))].sort_values("acres", ascending=False)
+    rest = by[~by.index.isin(list(CROP_COLORS))].sort_values("acres", ascending=False)
+    return pd.concat([crops, rest])
+
+
+def _month_start(m: str) -> pd.Timestamp:
+    return pd.Timestamp(m.replace("_", "-") + "-01")
+
+
+@st.cache_data(show_spinner=False)
+def _calendar(summ: dict, preds: dict, fields: pd.DataFrame) -> pd.DataFrame:
+    rows = []
+    for S in summ["seasons"]:
+        P = with_class(preds[S["key"]], fields)
+        months = [_month_start(m) for m in S["months"]]
+        cols = [f"NDVI_m{t}" for t in range(len(months))]
+        for c, g in P[P.status == "ok"].groupby("crop"):
+            v = g[cols].mean().to_numpy()
+            if not np.isfinite(v).any():
+                continue
+            pk = int(np.nanargmax(v))
+            thr = np.nanmin(v) + 0.5 * (np.nanmax(v) - np.nanmin(v))
+            a = pk
+            while a > 0 and v[a - 1] >= thr:
+                a -= 1
+            b = pk
+            while b < len(v) - 1 and v[b + 1] >= thr:
+                b += 1
+            rows.append(dict(crop=c, season=S["name"], s_start=pd.Timestamp(S["start"]),
+                             s_end=pd.Timestamp(S["end"]), start=months[a], end=months[b] + pd.offsets.MonthEnd(1),
+                             peak=months[pk] + pd.Timedelta(days=14), peak_ndvi=float(v[pk]),
+                             acres=float(g.acres.sum())))
+    return pd.DataFrame(rows)
+
+
+def crop_calendar(summ: dict, preds: dict, fields: pd.DataFrame) -> pd.DataFrame:
+    """Green window of each crop per season, from the monthly mean NDVI of the fields mapped as that crop
+    (months above half-way between the season's lowest and highest value). Real field data only."""
+    return _calendar(summ, {k: v for k, v in preds.items()}, fields[["field_id", "acres", "kanal"]])
+
+
+def calendar_chart(cal: pd.DataFrame) -> alt.LayerChart:
+    order = (cal.sort_values(["start", "acres"], ascending=[True, False]).drop_duplicates("crop").crop.tolist())
+    y = alt.Y("crop:N", sort=order, title=None,
+              axis=alt.Axis(labelOverlap=False, labelColor=TOKENS["ink"], labelFontSize=13, ticks=False,
+                            domain=False, labelPadding=8, labelLimit=200))
+    x = alt.X("start:T", title=None, axis=alt.Axis(format="%b", tickCount="month", labelColor=TOKENS["muted"],
+                                                     gridColor=TOKENS["grid"], domain=False))
+    tip = [alt.Tooltip("crop:N", title="Crop"), alt.Tooltip("season:N", title="Season"),
+           alt.Tooltip("start:T", format="%b %Y", title="Green from"),
+           alt.Tooltip("end:T", format="%b %Y", title="Green until"),
+           alt.Tooltip("peak:T", format="%b %Y", title="Greenest"),
+           alt.Tooltip("acres:Q", format=",.0f", title="Acres")]
+    seasons = cal.groupby("season").agg(a=("s_start", "min"), b=("s_end", "max")).reset_index()
+    band = alt.Chart(seasons).mark_rect(color=TOKENS["surface-alt"], opacity=0.7).encode(x="a:T", x2="b:T")
+    band_lab = alt.Chart(seasons).mark_text(align="left", baseline="top", dx=6, dy=-14, fontSize=12,
+                                            color=TOKENS["muted"]).encode(x="a:T", y=alt.value(0), text="season:N")
+    bars = alt.Chart(cal).mark_bar(height=14, cornerRadius=4).encode(
+        x=x, x2="end:T", y=y, tooltip=tip,
+        color=alt.Color("crop:N", scale=alt.Scale(domain=order, range=[CROP_COLORS.get(c, "#999") for c in order]),
+                        legend=None))
+    peak = alt.Chart(cal).mark_point(filled=True, size=60, color="white", stroke=TOKENS["ink"], strokeWidth=1.5
+                                     ).encode(x="peak:T", y=y, tooltip=tip)
+    return alt.layer(band, band_lab, bars, peak).properties(height=30 * len(order) + 24,
+                                                            padding={"top": 18}).configure_view(stroke=None)
+
+
 def render(rd: Path):
+    """Crop types: answer, map with field panel, signature check, accuracy, and the model evidence."""
     loaded = load(rd)
     if loaded is None:
-        st.info("Run the pipeline's `croptype` stage to identify crops: "
+        st.title("Crop types not identified yet", anchor=False)
+        st.info("Run the pipeline's crop-type step: "
                 "`python -m cropacre.pipeline --config <config> --stages croptype sample`.",
-                title="No crop-type results yet", icon=":material/info:")
+                title="No crop-type results for this season", icon=":material/info:")
         return
     summ, preds = loaded
-    seasons = {s["name"]: s for s in summ["seasons"]}
+    seasons = {S["name"]: S for S in summ["seasons"]}
     names = list(seasons)
-    with st.container(horizontal=True, vertical_alignment="center"):
-        name = st.segmented_control("Season", names, default=names[-1], key="ct_season",
-                                    label_visibility="collapsed") or names[-1]
-        S = seasons[name]
-        st.badge(f"{S['start']} → {S['end']}", icon=":material/calendar_month:", color="gray")
-        local = S["model"].get("local") or {}
-        if local:
-            st.badge(f"{local['overall_accuracy']:.0%} accurate on {local['n']} surveyed {local['district']} fields",
-                     icon=":material/verified:", color="green",
-                     help="Model trained WITHOUT this district's survey fields, then tested on them.")
-
-    key = S["key"]
-    P = preds[key].copy()
+    S = seasons[st.session_state.get("ct_season") or names[-1]]
     fields = load_table(str(rd / "fields_crop.gpkg"), mtime(rd / "fields_crop.gpkg"))
-    P = P.merge(fields[["field_id", "acres", "kanal"]], on="field_id", how="left")
-    P["class"] = P.apply(display_class, axis=1)
-    mnames = month_names(S["months"])
-    colors = {**CROP_COLORS, **STATUS_COLORS}
-
-    # ------------------------------------------------------------ headline: acres per crop
-    by = P.groupby("class").agg(acres=("acres", "sum"), fields=("field_id", "size")).sort_values("acres", ascending=False)
+    P = with_class(preds[S["key"]], fields)
+    by = acres_by_class(P)
     crops = [c for c in by.index if c in CROP_COLORS]
     others = [c for c in by.index if c not in CROP_COLORS]
     total = by.acres.sum()
-    prof = S["model"].get("profiles", {})
-    with st.grid(min(len(crops) + (1 if others else 0), 5), gap="small"):
-        for c in crops:
-            st.metric(c, f"{by.acres[c]:,.0f} ac", border=True, height="stretch",
-                      chart_data=prof.get(c), chart_type="area",
-                      delta=f"{by.acres[c] / total:.0%} of area · {by.fields[c]:,} fields", delta_color="off",
-                      delta_arrow="off",
-                      help="Mapped (unadjusted) acres. Sparkline = median NDVI of this crop's surveyed fields, "
-                           f"{mnames[0]}–{mnames[-1]}.")
-        if others:
-            st.metric("Unrecognised / not cropped", f"{by.acres[others].sum():,.0f} ac", border=True,
-                      height="stretch",
-                      delta=" · ".join(f"{o}: {by.fields[o]:,}" for o in others), delta_color="off", delta_arrow="off",
-                      help="Fields the model does not label with a surveyed crop: " +
-                           " ".join(f"**{STATUS_LABEL.get(k, k)}** - {v}" for k, v in STATUS_HELP.items() if k != "ok"))
+    mnames = month_names(S["months"])
+    colors = {**CROP_COLORS, **STATUS_COLORS}
+    local = S["model"].get("local") or {}
 
-    # ------------------------------------------------------------ map + inspector
-    sp = season_products(str(rd), mtime(rd / "s2_cube.npz")) if (rd / "s2_cube.npz").exists() else None
-    left, right = st.columns([3, 1.35], gap="medium")
-    with left, st.container(border=True):
+    # ------------------------------------------------------------ answer
+    top3 = crops[:3]
+    share = by.acres[top3].sum() / total
+    head = (", ".join(c.lower() for c in top3[:-1]) + f" and {top3[-1].lower()}") if len(top3) > 1 else top3[0]
+    facts = [("eco", f"{len(crops)} crops found in {len(P):,} fields")]
+    if local:
+        facts.append(("verified", f"{local['overall_accuracy']:.0%} right on {local['n']:,} surveyed {local['district']} fields"))
+    facts.append(("database", f"Learned from {S['model']['n_train']:,} ground-surveyed fields across Pakistan"))
+    answer(f"{head[0].upper() + head[1:]} cover {share:.0%} of {S['name']}", facts)
+
+    # ------------------------------------------------------------ map + field panel
+    with st.container(border=True):
         with st.container(horizontal=True, vertical_alignment="center"):
             st.subheader("Crop map", anchor=False)
-            view = st.segmented_control("Colour", ["Crop", "Confidence"], default="Crop", key="ct_view",
+            st.segmented_control("Season", names, default=names[-1], key="ct_season", label_visibility="collapsed")
+            view = st.segmented_control("Colour", ["Crop", "How sure"], default="Crop", key="ct_view",
                                         label_visibility="collapsed") or "Crop"
-        map_key = f"ct_map_{key}_{view}"
+        map_key = f"ct_map_{S['key']}_{view}"
         picked = selected_field(st.session_state.get(map_key))
         if picked is not None and picked != st.session_state.get("ct_last_pick"):
             st.session_state.ct_last_pick = picked
             st.session_state.ct_field_box = picked
-        tip = P.assign(conf=(P.confidence * 100).round(0).astype("Int64").astype(str) + " %",
-                       alts=P["set"].str.replace("|", ", "))
-        if view == "Crop":
-            fill = fill_by_category(tip, "class", colors, alpha=190)
-        else:
-            fill = fill_by_value(tip.fillna({"confidence": 0}), "confidence", 0.3, 1.0, BLUES)
-        field_map(rd, fields=tip, fill=fill, background=sp and sp["rgb_year"], height=540, key=map_key,
-                  selectable=True, highlight=st.session_state.get("ct_field_box"),
-                  tooltip={"Field": "field_id", "Crop": "class", "Confidence": "conf", "Could also be": "alts",
-                           "Acres": "acres"},
-                  alt=f"Fields coloured by identified crop, {name}")
-        if view == "Crop":
-            legend([(c, colors[c]) for c in crops + others])
-        else:
-            ramp_legend(BLUES, 0.3, 1.0, "Model confidence", "{:.0%}")
-        st.caption("Hover a field for its crop, confidence and the alternatives the model cannot rule out "
-                   "(90 % prediction set).")
+        left, right = st.columns([3, 2], gap="medium")
+        with left:
+            tip = P.assign(conf=(P.confidence * 100).round(0).astype("Int64").astype(str) + " %",
+                           alts=P["set"].str.replace("|", ", "))
+            if view == "Crop":
+                fill = fill_by_category(tip, "class", colors, alpha=200)
+            else:
+                fill = fill_by_value(tip.fillna({"confidence": 0}), "confidence", 0.3, 1.0, BLUES)
+            field_map(rd, fields=tip, fill=fill, background=season_image(str(rd), mtime(rd / "rgb.png")), height=500,
+                      key=map_key, selectable=True, highlight=st.session_state.get("ct_field_box"),
+                      tooltip={"Field": "field_id", "Crop": "class", "How sure": "conf", "Could also be": "alts",
+                               "Acres": "acres"},
+                      alt=f"Fields coloured by identified crop, {S['name']}")
+            if view == "Crop":
+                legend([(c, colors[c]) for c in crops + others])
+            else:
+                ramp_legend(BLUES, 0.3, 1.0, "How sure the model is", "{:.0%}")
+        with right:
+            fid = st.selectbox("Field number", sorted(P.field_id.astype(int).tolist()), index=None,
+                               key="ct_field_box", placeholder="Pick a field, or click one on the map",
+                               help="Hover the map to see a field's number.")
+            if fid is None:
+                d = by.reset_index().rename(columns={"class": "crop"})
+                d["crop"] = d.crop.where(d.crop.isin(crops), OTHER_LABEL)
+                d = d.groupby("crop", as_index=False).agg(acres=("acres", "sum"), fields=("fields", "sum"))
+                d["share"] = d.acres / d.acres.sum()
+                st.markdown(f"**Acres by crop**")
+                ranked_bars(d, "crop", "acres", {**CROP_COLORS, OTHER_LABEL: OTHER_COLOR},
+                            order=crops + ([OTHER_LABEL] if others else []),
+                            tooltip=[alt.Tooltip("crop:N", title="Crop"),
+                                     alt.Tooltip("acres:Q", format=",.0f", title="Acres"),
+                                     alt.Tooltip("fields:Q", format=",", title="Fields"),
+                                     alt.Tooltip("share:Q", format=".0%", title="Share")],
+                            alt_text=f"Acres per crop, {S['name']}")
+                note("Map counts. Pick a field to see how sure the model is and what else it could be.")
+            else:
+                inspector(P[P.field_id == fid].iloc[0], S, mnames, colors)
 
-    with right, st.container(border=True, height="stretch"):
-        fid = st.selectbox("Field #", sorted(P.field_id.astype(int).tolist()), index=None, key="ct_field_box",
-                           placeholder="Type or pick a field number", help="Hover the map to see a field's number.")
-        if fid is None:
-            st.subheader("Field inspector", anchor=False)
-            st.caption(":material/touch_app: Enter a field number to see how sure the model is, which crops it "
-                       "weighed, and how the field's greenness compares with surveyed fields of that crop.")
-        else:
-            inspector(P[P.field_id == fid].iloc[0], S, mnames, colors)
-
-    # ------------------------------------------------------------ acres + signature check
-    c1, c2 = st.columns(2, gap="medium")
-    with c1, st.container(border=True, height="stretch"):
-        st.subheader("Acres by crop", anchor=False)
-        d = by.reset_index().rename(columns={"class": "crop"})
-        d["share"] = d.acres / total
-        order = crops + others
-        bars = alt.Chart(d).mark_bar(cornerRadiusEnd=4, height=18).encode(
-            x=alt.X("acres:Q", title="Mapped acres (unadjusted)", axis=alt.Axis(gridOpacity=0.4)),
-            y=alt.Y("crop:N", sort=order, title=None),
-            color=alt.Color("crop:N", scale=alt.Scale(domain=order, range=[colors[c] for c in order]), legend=None),
-            tooltip=[alt.Tooltip("crop:N"), alt.Tooltip("acres:Q", format=",.0f"), alt.Tooltip("fields:Q", format=","),
-                     alt.Tooltip("share:Q", format=".1%")])
-        text = bars.mark_text(align="left", dx=4, fontSize=11, color="#555").encode(
-            text=alt.Text("acres:Q", format=",.0f"), color=alt.value("#555"))
-        st.altair_chart((bars + text).properties(height=max(140, 32 * len(order))),
-                        alt="Mapped acres per identified crop")
-        st.caption("Map counts. The error-adjusted acreage with a 95 % confidence interval comes from the field "
-                   "check on the *Acreage & supply* page, which now samples by these crops.")
-
-    with c2, st.container(border=True, height="stretch"):
-        st.subheader("Signature check", anchor=False)
+    # ------------------------------------------------------------ signature check
+    with st.container(border=True):
+        st.subheader("Do these fields grow like the surveyed ones?", anchor=False)
+        prof = S["model"].get("profiles", {})
         rows = []
         for c in crops:
             sub = P[P["class"] == c]
             for t, m in enumerate(mnames):
-                rows.append(dict(crop=c, month=m, t=t, source="Our fields (mean)", ndvi=sub[f"NDVI_m{t}"].mean()))
+                rows.append(dict(crop=c, month=m, source="Fields here", ndvi=sub[f"NDVI_m{t}"].mean()))
                 if c in prof:
-                    rows.append(dict(crop=c, month=m, t=t, source="Surveyed fields (median)", ndvi=prof[c][t]))
+                    rows.append(dict(crop=c, month=m, source="Surveyed fields", ndvi=prof[c][t]))
         d = pd.DataFrame(rows)
         if len(d):
             ch = alt.Chart(d).mark_line(strokeWidth=2).encode(
                 x=alt.X("month:N", sort=mnames, title=None,
-                        axis=alt.Axis(labelAngle=0, labelExpr="substring(datum.label, 0, 1)")),
-                y=alt.Y("ndvi:Q", title=None, scale=alt.Scale(domain=[0, 0.9]), axis=alt.Axis(tickCount=3)),
-                color=alt.Color("crop:N", scale=alt.Scale(domain=crops, range=[colors[c] for c in crops]),
-                                legend=None),
-                strokeDash=alt.StrokeDash("source:N", title=None,
-                                          sort=["Our fields (mean)", "Surveyed fields (median)"],
+                        axis=alt.Axis(labelAngle=0, labelExpr="substring(datum.label, 0, 1)",
+                                      labelColor=TOKENS["muted"])),
+                y=alt.Y("ndvi:Q", title=None, scale=alt.Scale(domain=[0, 0.9]),
+                        axis=alt.Axis(tickCount=3, labelColor=TOKENS["muted"], gridColor=TOKENS["grid"])),
+                color=alt.Color("crop:N", scale=alt.Scale(domain=crops, range=[colors[c] for c in crops]), legend=None),
+                strokeDash=alt.StrokeDash("source:N", title=None, sort=["Fields here", "Surveyed fields"],
                                           scale=alt.Scale(range=[[1, 0], [4, 3]]),
                                           legend=alt.Legend(orient="top", symbolType="stroke", symbolStrokeWidth=2,
-                                                            symbolStrokeColor="#475569")),
-                tooltip=["crop:N", "source:N", "month:N", alt.Tooltip("ndvi:Q", format=".2f")]
-            ).properties(width=105, height=80).facet(
+                                                            symbolStrokeColor=TOKENS["ink"],
+                                                            labelColor=TOKENS["ink"])),
+                tooltip=[alt.Tooltip("crop:N", title="Crop"), alt.Tooltip("source:N", title="Curve"),
+                         alt.Tooltip("month:N", title="Month"), alt.Tooltip("ndvi:Q", format=".2f", title="Greenness")]
+            ).properties(width=195, height=90).facet(
                 facet=alt.Facet("crop:N", sort=crops, title=None,
-                                header=alt.Header(labelFontWeight="bold", labelFontSize=12)),
-                columns=4, spacing=10)
-            st.altair_chart(ch, alt="Monthly NDVI of our fields per identified crop against the surveyed median")
-        st.caption("NDVI by month. Solid = our fields identified as the crop; dashed = the survey's fields of that "
-                   "crop (2022-23). Matching shapes mean the identification is plausible. A shift of a few weeks is "
-                   "normal between years.")
+                                header=alt.Header(labelFontWeight="bold", labelFontSize=13, labelColor=TOKENS["ink"])),
+                columns=4, spacing=14)
+            st.altair_chart(ch, alt="Monthly greenness of fields here per crop against surveyed fields of that crop")
+        note(f"Monthly greenness (NDVI), {mnames[0]} to {mnames[-1]}. Solid: fields here mapped as the crop; dashed: "
+             "surveyed fields of that crop (2022-23). Similar shapes mean the crop names are plausible; a shift of a "
+             "few weeks between years is normal.")
 
     accuracy_section(S, colors)
 
 
 def inspector(f: pd.Series, S: dict, mnames: list[str], colors: dict):
-    st.subheader(f"Field #{int(f.field_id)}", anchor=False)
+    st.subheader(f"Field {int(f.field_id)}", anchor=False)
     color = {"ok": "green", "unfamiliar": "orange", "not_cropped": "gray", "no_data": "gray"}.get(f.status, "gray")
-    st.badge(f["class"], icon=":material/grass:", color=color)
-    if pd.notna(f.get("confidence")):
-        st.caption(f"{f.acres:.2f} acres ({f.kanal:.1f} kanal) · confidence {f.confidence:.0%} · "
-                   f"could also be: {f['set'].replace('|', ', ')}")
-    st.caption(STATUS_HELP.get(f.status, ""))
+    with st.container(horizontal=True, vertical_alignment="center"):
+        st.badge(f["class"], icon=":material/grass:", color=color)
+        st.markdown(f":small[:gray[{f.acres:.2f} acres ({f.kanal:.1f} kanal)]]", width="content")
+    if f.status == "ok" and pd.notna(f.get("confidence")):
+        alts = [c for c in str(f["set"]).split("|") if c and c != f.crop]
+        st.markdown(f"**{f.confidence:.0%} sure.** " + (f"Could also be {', '.join(alts)}." if alts
+                                                         else "No other crop is likely."))
+    else:
+        st.markdown(STATUS_HELP.get(f.status, ""))
     pcols = [c for c in f.index if c.startswith("p_")]
     if pcols:
-        d = pd.DataFrame({"crop": [c[2:] for c in pcols], "p": [float(f[c]) for c in pcols]}).sort_values(
-            "p", ascending=False)
-        ch = alt.Chart(d).mark_bar(cornerRadiusEnd=3, height=12).encode(
-            x=alt.X("p:Q", title="Probability", scale=alt.Scale(domain=[0, 1]), axis=alt.Axis(format="%")),
-            y=alt.Y("crop:N", sort=d.crop.tolist(), title=None),
-            color=alt.Color("crop:N", scale=alt.Scale(domain=list(d.crop), range=[colors.get(c, "#999")
-                                                                                   for c in d.crop]), legend=None),
-            tooltip=["crop:N", alt.Tooltip("p:Q", format=".1%")])
-        st.altair_chart(ch.properties(height=28 * len(d) + 30), alt="Crop probabilities for this field")
+        d = pd.DataFrame({"crop": [c[2:] for c in pcols], "p": [float(f[c]) for c in pcols]})
+        d = d[d.p >= 0.01].sort_values("p", ascending=False)
+        ranked_bars(d, "crop", "p", colors, fmt=".0%", height_per_bar=24, xmax=1.15,
+                    tooltip=[alt.Tooltip("crop:N", title="Crop"), alt.Tooltip("p:Q", format=".1%", title="Chance")],
+                    alt_text="Chance of each crop for this field")
     prof = S["model"].get("profiles", {})
-    rows = [dict(month=m, t=t, curve="This field", ndvi=float(f[f"NDVI_m{t}"])) for t, m in enumerate(mnames)]
     top = f.crop if isinstance(f.crop, str) else None
+    rows = [dict(month=m, curve="This field", ndvi=float(f[f"NDVI_m{t}"])) for t, m in enumerate(mnames)]
     if top in prof:
-        rows += [dict(month=m, t=t, curve=f"Surveyed {top}", ndvi=prof[top][t]) for t, m in enumerate(mnames)]
+        rows += [dict(month=m, curve=f"Surveyed {top}", ndvi=prof[top][t]) for t, m in enumerate(mnames)]
     d = pd.DataFrame(rows)
-    ch = alt.Chart(d).mark_line(strokeWidth=2, point=True).encode(
-        x=alt.X("month:N", sort=mnames, title=None), y=alt.Y("ndvi:Q", title="NDVI", scale=alt.Scale(domain=[0, 0.9])),
-        color=alt.Color("curve:N", title=None, legend=alt.Legend(orient="top"),
-                        scale=alt.Scale(range=["#14201A", colors.get(top, "#999")])),
+    ch = alt.Chart(d).mark_line(strokeWidth=2, point=alt.OverlayMarkDef(size=36)).encode(
+        x=alt.X("month:N", sort=mnames, title=None, axis=alt.Axis(labelAngle=0, labelColor=TOKENS["muted"])),
+        y=alt.Y("ndvi:Q", title="Greenness", scale=alt.Scale(domain=[0, 0.9]),
+                axis=alt.Axis(tickCount=4, labelColor=TOKENS["muted"], titleColor=TOKENS["muted"],
+                              gridColor=TOKENS["grid"])),
+        color=alt.Color("curve:N", title=None, legend=alt.Legend(orient="top", labelColor=TOKENS["ink"]),
+                        scale=alt.Scale(range=[TOKENS["ink"], colors.get(top, "#999")])),
         strokeDash=alt.StrokeDash("curve:N", legend=None, scale=alt.Scale(range=[[1, 0], [4, 3]])),
-        tooltip=["curve:N", "month:N", alt.Tooltip("ndvi:Q", format=".2f")])
-    st.altair_chart(ch.properties(height=170), alt="This field's monthly NDVI against the surveyed median")
+        tooltip=[alt.Tooltip("curve:N", title="Curve"), alt.Tooltip("month:N", title="Month"),
+                 alt.Tooltip("ndvi:Q", format=".2f", title="Greenness")])
+    st.altair_chart(ch.properties(height=170), alt="This field's monthly greenness against surveyed fields of its crop")
+    note("Greenness (NDVI) each month; the closer the two curves, the more typical this field is for the crop.")
 
 
 def accuracy_section(S: dict, colors: dict):
     M = S["model"]
     cv, local, conf = M["district_cv"], M.get("local") or {}, M["conformal"]
+    rr = conf["region_robust"]
     with st.container(border=True):
-        st.subheader("How accurate is it?", anchor=False)
-        st.caption(f"Trained on {M['n_train']:,} fields from the Asian Development Bank crop-type survey "
-                   f"({M['districts']} districts, {S['name'].split()[0]} 2022-23 season). Every score below is "
-                   "measured on districts the model never saw while training.")
-        with st.grid(5, gap="small"):
-            st.metric("Accuracy · unseen districts", f"{cv['overall_accuracy']:.1%}", border=True,
-                      help="5-fold cross-validation with whole districts held out (no district in both train and "
-                           "test).")
-            st.metric("Macro-F1 · unseen districts", f"{cv['macro_f1']:.2f}", border=True,
-                      help="Average F1 over crops, so minor crops count as much as wheat or rice.")
+        st.subheader("How sure is it?", anchor=False)
+        with st.grid(3, gap="small"):
             if local:
-                st.metric(f"Accuracy · {local['district']}", f"{local['overall_accuracy']:.1%}", border=True,
-                          help=f"Trained without {local['district']}, tested on its {local['n']} surveyed fields - "
-                               "the best estimate of accuracy in this AOI.")
-                st.metric(f"Macro-F1 · {local['district']}", f"{local['macro_f1']:.2f}", border=True)
-            rr = conf["region_robust"]
-            st.metric("Prediction-set coverage", f"{rr['coverage']:.1%}", border=True,
-                      help=f"Target 90 %. The 'could also be' list contains the true crop this often (mean "
-                           f"{rr['mean_set_size']:.2f} crops per list). Region-robust calibration: worst district "
-                           f"{rr['worst_district_coverage']:.0%}.")
-        c1, c2 = st.columns(2, gap="medium")
-        with c1:
-            src = local if local else cv
-            pc = pd.DataFrame(src["per_class"])
-            st.markdown(f"**Per crop** · {'held-out ' + local['district'] if local else 'unseen districts'}")
-            st.dataframe(pc, hide_index=True, width="stretch", column_config={
-                "crop": "Crop",
-                "precision": st.column_config.ProgressColumn("Precision", format="percent", min_value=0, max_value=1,
-                                                             help="Of fields mapped as this crop, share that are."),
-                "recall": st.column_config.ProgressColumn("Recall", format="percent", min_value=0, max_value=1,
-                                                          help="Of this crop's fields, share the map finds."),
-                "f1": st.column_config.NumberColumn("F1", format="%.2f"),
-                "support": st.column_config.NumberColumn("Surveyed fields")}, alt="Precision, recall and F1 per crop")
-        with c2:
-            cm = src["confusion"]
-            labs = cm["labels"]
-            m = np.array(cm["matrix"], float)
-            rowp = m / np.maximum(m.sum(1, keepdims=True), 1)
-            d = pd.DataFrame([dict(truth=a, predicted=b, n=int(m[i, j]), share=rowp[i, j])
-                              for i, a in enumerate(labs) for j, b in enumerate(labs)])
-            st.markdown("**Confusion** · rows = surveyed crop, columns = mapped crop")
-            base = alt.Chart(d).encode(x=alt.X("predicted:N", sort=labs, title=None, axis=alt.Axis(labelAngle=-30)),
-                                       y=alt.Y("truth:N", sort=labs, title=None))
-            heat = base.mark_rect(stroke="white", strokeWidth=2).encode(
-                color=alt.Color("share:Q", scale=alt.Scale(range=BLUES[:1] + BLUES[3:], domain=[0, 1]), legend=None),
-                tooltip=["truth:N", "predicted:N", alt.Tooltip("n:Q", title="fields"),
-                         alt.Tooltip("share:Q", format=".0%", title="share of row")])
-            txt = base.mark_text(fontSize=11).encode(
-                text=alt.Text("n:Q"), color=alt.condition("datum.share > 0.5", alt.value("white"), alt.value("#333")))
-            st.altair_chart((heat + txt).properties(height=34 * len(labs) + 40),
-                            alt="Confusion matrix of surveyed against mapped crops")
+                st.metric(f"Right in {local['district']}", f"{local['overall_accuracy']:.0%}", border=True,
+                          height="stretch",
+                          help=f"Trained without {local['district']}, then tested on its {local['n']} surveyed fields: "
+                               "the best estimate of accuracy in this area.")
+            st.metric("Right in districts it never saw", f"{cv['overall_accuracy']:.0%}", border=True,
+                      height="stretch",
+                      help="Whole districts held out of training, five times over (district-grouped cross-validation).")
+            st.metric("'Could also be' list holds the right crop", f"{rr['coverage']:.0%}", border=True,
+                      height="stretch",
+                      help=f"Target 90 %. On average the list names {rr['mean_set_size']:.2f} crops; the worst district "
+                           f"reaches {rr['worst_district_coverage']:.0%} (region-robust conformal calibration).")
+        src = local if local else cv
+        pc = pd.DataFrame(src["per_class"])
+        cm = src["confusion"]
+        mapped = dict(zip(cm["labels"], np.array(cm["matrix"]).sum(0).tolist()))
+        pc["mapped"] = pc.crop.map(mapped).fillna(0).astype(int)
+        pc["precision"] = (pc.precision * 100).round(0)
+        pc["recall"] = (pc.recall * 100).round(0)
+        st.markdown(f"**Crop by crop, {'surveyed ' + local['district'] + ' fields' if local else 'unseen districts'}**")
+        st.dataframe(pc[["crop", "precision", "recall", "mapped", "support"]], hide_index=True, width="stretch",
+                     alt="How often each crop is right and found", column_config={
+                         "crop": "Crop",
+                         "precision": st.column_config.ProgressColumn(
+                             "When the map says this crop, it is right", format="%d%%", min_value=0, max_value=100,
+                             help="Precision: of the test fields mapped as this crop, the share that really are."),
+                         "recall": st.column_config.ProgressColumn(
+                             "Share of this crop's fields the map finds", format="%d%%", min_value=0, max_value=100,
+                             help="Recall: of the test fields that are this crop, the share the map labels correctly."),
+                         "mapped": st.column_config.NumberColumn("Test fields mapped as it"),
+                         "support": st.column_config.NumberColumn("Surveyed as it")})
+        weak = pc[(pc.mapped >= 5) & (pc.precision < 50)]
+        note("Read the first column as 'how far to trust a field labelled with this crop'. "
+             + (" ".join(f"Treat {r.crop.lower()} with care: of {r.mapped} test fields mapped as {r.crop.lower()}, "
+                         f"only {r.precision:.0f}% were." for r in weak.itertuples())
+                if len(weak) else "Every crop the map labels five or more times is right more often than not."))
 
-    bench = M.get("benchmark")
-    if bench:
-        with st.container(border=True):
-            st.subheader("Compared with published deep-learning models", anchor=False)
+    with st.expander("Model evidence for the FYP report", icon=":material/science:"):
+        evidence(S, colors)
+
+
+def evidence(S: dict, colors: dict):
+    """Confusion matrix, benchmark, chlorophyll ablation and feature importance (all measured)."""
+    M = S["model"]
+    cv, local = M["district_cv"], M.get("local") or {}
+    src = local if local else cv
+    st.markdown(f"Trained on **{M['n_train']:,}** fields from the Asian Development Bank crop-type survey "
+                f"({M['districts']} districts, {S['name'].split()[0]} 2022-23). Unseen-district scores: accuracy "
+                f"{cv['overall_accuracy']:.1%}, macro-F1 {cv['macro_f1']:.2f}"
+                + (f"; {local['district']}: accuracy {local['overall_accuracy']:.1%}, macro-F1 {local['macro_f1']:.2f}."
+                   if local else "."))
+    c1, c2 = st.columns(2, gap="medium")
+    with c1:
+        st.markdown("**Which crops get mixed up**")
+        cm = src["confusion"]
+        labs = cm["labels"]
+        m = np.array(cm["matrix"], float)
+        rowp = m / np.maximum(m.sum(1, keepdims=True), 1)
+        d = pd.DataFrame([dict(truth=a, predicted=b, n=int(m[i, j]), share=rowp[i, j])
+                          for i, a in enumerate(labs) for j, b in enumerate(labs)])
+        base = alt.Chart(d).encode(x=alt.X("predicted:N", sort=labs, title="Mapped as",
+                                           axis=alt.Axis(labelAngle=-30, labelColor=TOKENS["ink"])),
+                                   y=alt.Y("truth:N", sort=labs, title="Surveyed as",
+                                           axis=alt.Axis(labelColor=TOKENS["ink"])))
+        heat = base.mark_rect(stroke="white", strokeWidth=2).encode(
+            color=alt.Color("share:Q", scale=alt.Scale(range=BLUES[:1] + BLUES[3:], domain=[0, 1]), legend=None),
+            tooltip=[alt.Tooltip("truth:N", title="Surveyed"), alt.Tooltip("predicted:N", title="Mapped"),
+                     alt.Tooltip("n:Q", title="Fields"), alt.Tooltip("share:Q", format=".0%", title="Share of row")])
+        txt = base.mark_text(fontSize=12).encode(
+            text=alt.Text("n:Q"), color=alt.condition("datum.share > 0.5", alt.value("white"), alt.value(TOKENS["ink"])))
+        st.altair_chart((heat + txt).properties(height=34 * len(labs) + 60), alt="Confusion matrix")
+        note("Each row is a surveyed crop; the dark diagonal is fields named correctly.")
+    with c2:
+        bench = M.get("benchmark")
+        if bench:
+            st.markdown("**Against published models, same test fields**")
             d = pd.DataFrame(bench)
             d["who"] = np.where(d.source == "this project", "This project", "Ali et al. 2026")
-            ch = alt.Chart(d).mark_circle(size=140, opacity=1, stroke="white", strokeWidth=1.5).encode(
-                x=alt.X("macro_f1:Q", title="Macro-F1 on the paper's held-out districts (higher is better)",
-                        scale=alt.Scale(zero=False, nice=False,
-                                        domain=[d.macro_f1.min() - 0.01, min(1, d.macro_f1.max() + 0.01)])),
-                y=alt.Y("model:N", sort=alt.EncodingSortField("macro_f1", order="descending"), title=None,
-                        axis=alt.Axis(labelLimit=320, labelFontSize=12, labelOverlap=False)),
-                color=alt.Color("who:N", title=None, legend=alt.Legend(orient="top"),
-                                scale=alt.Scale(domain=["This project", "Ali et al. 2026"],
-                                                range=["#008a17", "#b9bec4"])),
-                tooltip=["model:N", "who:N", alt.Tooltip("macro_f1:Q", format=".3f"),
-                         alt.Tooltip("overall_accuracy:Q", format=".1%", title="accuracy")])
+            srt = alt.EncodingSortField("macro_f1", order="descending")
             d["x0"] = d.macro_f1.min() - 0.01
-            rule = alt.Chart(d).mark_rule(strokeWidth=1, color="#d0d4d9").encode(
-                x="x0:Q", x2="macro_f1:Q", y=alt.Y("model:N", sort=alt.EncodingSortField("macro_f1", order="descending")))
-            lab = alt.Chart(d).mark_text(align="left", dx=10, fontSize=11, color="#475569").encode(
-                x="macro_f1:Q", y=alt.Y("model:N", sort=alt.EncodingSortField("macro_f1", order="descending")),
-                text=alt.Text("macro_f1:Q", format=".3f"))
-            st.altair_chart((rule + ch + lab).properties(height=30 * len(d) + 30),
-                            alt="Macro-F1 of this project's model against published models on the same test fields")
-            st.caption("Same test fields (whole districts held out, split published with the dataset). The paper's "
-                       "models are deep networks trained on a GPU; ours is gradient-boosted trees on engineered "
-                       "chlorophyll and phenology features, trained on a laptop CPU in minutes.")
-
+            dom = [d.macro_f1.min() - 0.01, min(1, d.macro_f1.max() + 0.02)]
+            ch = alt.Chart(d).mark_circle(size=130, opacity=1, stroke="white", strokeWidth=1.5).encode(
+                x=alt.X("macro_f1:Q", title="Macro-F1 (higher is better)", scale=alt.Scale(zero=False, nice=False, domain=dom),
+                        axis=alt.Axis(labelColor=TOKENS["muted"], titleColor=TOKENS["muted"], gridColor=TOKENS["grid"])),
+                y=alt.Y("model:N", sort=srt, title=None,
+                        axis=alt.Axis(labelLimit=260, labelOverlap=False, labelColor=TOKENS["ink"])),
+                color=alt.Color("who:N", title=None, legend=alt.Legend(orient="top", labelColor=TOKENS["ink"]),
+                                scale=alt.Scale(domain=["This project", "Ali et al. 2026"],
+                                                range=[TOKENS["primary"], TOKENS["faint"]])),
+                tooltip=[alt.Tooltip("model:N", title="Model"), alt.Tooltip("who:N", title="By"),
+                         alt.Tooltip("macro_f1:Q", format=".3f", title="Macro-F1"),
+                         alt.Tooltip("overall_accuracy:Q", format=".1%", title="Accuracy")])
+            rule = alt.Chart(d).mark_rule(strokeWidth=1, color=TOKENS["border"]).encode(
+                x="x0:Q", x2="macro_f1:Q", y=alt.Y("model:N", sort=srt))
+            lab = alt.Chart(d).mark_text(align="left", dx=10, fontSize=12, color=TOKENS["ink"]).encode(
+                x="macro_f1:Q", y=alt.Y("model:N", sort=srt), text=alt.Text("macro_f1:Q", format=".3f"))
+            st.altair_chart((rule + ch + lab).properties(height=28 * len(d) + 30), alt="Benchmark against published models")
+            note("Same held-out districts as the paper. Its models are deep networks trained on a GPU; this one is "
+                 "gradient-boosted trees trained on a laptop CPU.")
     c1, c2 = st.columns(2, gap="medium")
-    with c1, st.container(border=True, height="stretch"):
-        st.subheader("Does chlorophyll help?", anchor=False)
+    with c1:
         abl = M.get("ablation")
         if abl:
+            st.markdown("**Does chlorophyll help?**")
             d = pd.DataFrame(abl)
-            lab = {"broadband": "Visible + NIR + SWIR only", "rededge": "+ red-edge bands",
+            lab = {"broadband": "Visible, NIR, SWIR only", "rededge": "+ red-edge bands",
                    "chlorophyll": "+ chlorophyll indices"}
             d["features"] = d.feature_set.map(lab)
             long = d.melt(id_vars=["features"], value_vars=[c for c in ("cv_macro_f1", "local_macro_f1") if c in d],
                           var_name="test", value_name="macro_f1")
-            long["test"] = long.test.map({"cv_macro_f1": "Unseen test districts",
-                                          "local_macro_f1": f"{(M.get('local') or {}).get('district', 'Local')}"})
-            ch = alt.Chart(long).mark_bar(cornerRadiusEnd=3, height=14).encode(
-                x=alt.X("macro_f1:Q", title="Macro-F1", scale=alt.Scale(zero=False)),
-                y=alt.Y("features:N", sort=list(lab.values()), title=None, axis=alt.Axis(labelLimit=220)),
+            long["test"] = long.test.map({"cv_macro_f1": "Unseen districts",
+                                          "local_macro_f1": (M.get("local") or {}).get("district", "Local")})
+            ch = alt.Chart(long).mark_bar(cornerRadiusEnd=3, height=12).encode(
+                x=alt.X("macro_f1:Q", title="Macro-F1", axis=alt.Axis(labelColor=TOKENS["muted"], gridColor=TOKENS["grid"])),
+                y=alt.Y("features:N", sort=list(lab.values()), title=None,
+                        axis=alt.Axis(labelLimit=220, labelColor=TOKENS["ink"])),
                 yOffset="test:N",
-                color=alt.Color("test:N", title=None, scale=alt.Scale(range=["#9dc8f7", "#1b64be"]),
-                                legend=alt.Legend(orient="top")),
-                tooltip=["features:N", "test:N", alt.Tooltip("macro_f1:Q", format=".3f")])
-            st.altair_chart(ch.properties(height=200), alt="Macro-F1 with and without red-edge / chlorophyll features")
+                color=alt.Color("test:N", title=None, scale=alt.Scale(range=[BLUES[2], BLUES[7]]),
+                                legend=alt.Legend(orient="top", labelColor=TOKENS["ink"])),
+                tooltip=[alt.Tooltip("features:N", title="Features"), alt.Tooltip("test:N", title="Test"),
+                         alt.Tooltip("macro_f1:Q", format=".3f", title="Macro-F1")])
+            st.altair_chart(ch.properties(height=190), alt="Macro-F1 with and without chlorophyll features")
             b = d.set_index("feature_set")
             gain = b.cv_macro_f1["chlorophyll"] - b.cv_macro_f1["broadband"]
-            msg = f"Adding red-edge + chlorophyll changes macro-F1 by **{gain:+.3f}** in unseen districts"
+            msg = f"Red-edge and chlorophyll features change macro-F1 by {gain:+.3f} in unseen districts"
             if "local_oa" in b:
                 msg += (f" and accuracy in {(M.get('local') or {}).get('district', 'the local district')} by "
-                        f"**{(b.local_oa['chlorophyll'] - b.local_oa['broadband']) * 100:+.1f} points**")
-            st.caption(msg + ". Same model and test fields, three feature sets. Red-edge bands sit on the chlorophyll "
-                       "absorption edge; CIre, NDRE, MTCI and GCVI turn them into leaf-chlorophyll estimates. They help "
-                       "most where crops are equally green but differ in leaf chemistry (Kharif).")
-        else:
-            st.caption("Run `python scripts/croptype_evaluate.py` to measure it.")
-    with c2, st.container(border=True, height="stretch"):
-        st.subheader("What the model looks at", anchor=False)
+                        f"{(b.local_oa['chlorophyll'] - b.local_oa['broadband']) * 100:+.1f} points")
+            note(msg + ". Same model and test fields, three feature sets.")
+    with c2:
+        st.markdown("**What the model looks at**")
         imp = pd.Series(M["importance_by_variable"]).rename("share").reset_index().rename(columns={"index": "variable"})
         fam = {"B5": "Red-edge", "B6": "Red-edge", "B7": "Red-edge", "B8A": "Red-edge", "CIre": "Chlorophyll index",
                "NDRE": "Chlorophyll index", "MTCI": "Chlorophyll index", "GCVI": "Chlorophyll index"}
         imp["family"] = imp.variable.map(fam).fillna("Visible / NIR / SWIR")
-        imp = imp.head(14)
+        imp = imp.head(12)
         ch = alt.Chart(imp).mark_bar(cornerRadiusEnd=3, height=12).encode(
-            x=alt.X("share:Q", title="Share of model gain", axis=alt.Axis(format="%")),
-            y=alt.Y("variable:N", sort="-x", title=None, axis=alt.Axis(labelOverlap=False)),
-            color=alt.Color("family:N", title=None, legend=alt.Legend(orient="top"),
+            x=alt.X("share:Q", title="Share of model gain", axis=alt.Axis(format="%", labelColor=TOKENS["muted"],
+                                                                         gridColor=TOKENS["grid"])),
+            y=alt.Y("variable:N", sort="-x", title=None, axis=alt.Axis(labelOverlap=False, labelColor=TOKENS["ink"])),
+            color=alt.Color("family:N", title=None, legend=alt.Legend(orient="top", labelColor=TOKENS["ink"]),
                             scale=alt.Scale(domain=["Visible / NIR / SWIR", "Red-edge", "Chlorophyll index"],
-                                            range=["#9aa0a6", "#257de0", "#008a17"])),
-            tooltip=["variable:N", "family:N", alt.Tooltip("share:Q", format=".1%")])
+                                            range=[TOKENS["faint"], BLUES[4], CROP_COLORS["Sugarcane"]])),
+            tooltip=[alt.Tooltip("variable:N", title="Variable"), alt.Tooltip("family:N", title="Family"),
+                     alt.Tooltip("share:Q", format=".1%", title="Share")])
         st.altair_chart(ch.properties(height=22 * len(imp) + 20), alt="Feature importance by variable")
+        note("Share of the model's decisions that rest on each band or index.")

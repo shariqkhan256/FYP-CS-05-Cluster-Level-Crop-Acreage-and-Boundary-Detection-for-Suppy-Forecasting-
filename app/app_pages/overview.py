@@ -1,162 +1,134 @@
 import altair as alt
-import pandas as pd
 import streamlit as st
 
 from common import crop_bundle, load_table, mtime, require_run, run_files
 import croptype_view
-from viz import (CROP_COLORS, GREENS, STATUS_COLORS, calendar_chart, field_map, fill_by_category, legend,
-                 profile_chart, ramp_legend, season_products)
+from viz import (CROP_COLORS, GREENS, OTHER_COLOR, OTHER_LABEL, STATUS_COLORS, answer, field_map, fill_by_category,
+                 fmt_date, legend, note, ramp_legend, ranked_bars, season_image, season_products)
 
 rd = require_run()
 rf = run_files(rd)
 meta, cfg = rf["meta"], rf["cfg"]
-bundle = crop_bundle(rd)
 ct = croptype_view.load(rd)
+fields = load_table(str(rd / "fields.gpkg"), mtime(rd / "fields.gpkg"))
+if fields is None:
+    st.title("Nothing mapped yet", anchor=False)
+    st.info("Run the pipeline's `boundaries` and `crop` stages to fill this page.", title="No fields yet",
+            icon=":material/hourglass_empty:")
+    st.stop()
 
-st.title("Cluster crop acreage", anchor=False)
 aoi = cfg.get("aoi", {})
-with st.container(horizontal=True, vertical_alignment="center"):
-    st.caption(f":material/location_on: {aoi.get('description', rd.name)}")
-    st.badge(f"Season {meta['start'][:4]}", icon=":material/calendar_month:", color="green")
-    st.badge(f"{len(meta['dates'])} clear Sentinel-2 dates", icon=":material/satellite_alt:", color="blue")
-    latest = pd.Timestamp(meta["dates"][-1])
-    st.badge(f"Latest image {latest:%d %b %Y}", icon=":material/update:", color="violet",
-             help="Newest cloud-free Sentinel-2 acquisition in this run. Sentinel-2 revisits every ~5 days; "
-                  "re-run the pipeline with a later season end date to bring in newer images.")
-    if not cfg.get("crop", {}).get("target_crop"):
-        st.badge("Demo area, awaiting VGreen pilot", icon=":material/science:", color="orange")
+total_acres = float(fields["acres"].sum())
+place = aoi.get("district") or aoi.get("description", rd.name)
+demo = not cfg.get("crop", {}).get("target_crop")
+facts = [("location_on", f"{place} district, demo area" if demo else place),
+         ("grid_on", f"{len(fields):,} fields, {total_acres:,.0f} acres of cropland"),
+         ("satellite_alt", f"Newest satellite image {fmt_date(meta['dates'][-1])}")]
 
-if bundle is None:
-    fields = load_table(str(rd / "fields.gpkg"), mtime(rd / "fields.gpkg"))
-    if fields is None:
-        st.info("Run the pipeline's `boundaries` and `crop` stages to fill this page.", title="Nothing yet")
-        st.stop()
-    desc = cal = series = None
+# ============================================================================ crop types available
+if ct:
+    summ, preds = ct
+    seasons = {S["name"]: S for S in summ["seasons"]}
+    default = next(S["name"] for S in summ["seasons"]
+                   if S["key"] == summ.get("map_season", summ["seasons"][-1]["key"]))
+    S = seasons[st.session_state.get("ov_season") or default]
+    P = croptype_view.with_class(preds[S["key"]], fields)
+    by = croptype_view.acres_by_class(P)
+    crops = [c for c in by.index if c in CROP_COLORS]
+    top = crops[0]
+    answer(f"{S['name']}: {top.lower()} leads with {by.acres[top]:,.0f} of {total_acres:,.0f} acres", facts)
+
+    with st.container(border=True):
+        with st.container(horizontal=True, vertical_alignment="center"):
+            st.subheader("Which crop is where", anchor=False)
+            st.segmented_control("Season", list(seasons), default=default, key="ov_season",
+                                 label_visibility="collapsed")
+            view = st.segmented_control("Map", ["Crops", "Satellite", "Greenness"], default="Crops",
+                                        key="ov_view", label_visibility="collapsed") or "Crops"
+        left, right = st.columns([3, 2], gap="medium")
+        with left:
+            bg = season_image(str(rd), mtime(rd / "rgb.png"))
+            colors = {**CROP_COLORS, **STATUS_COLORS}
+            tip = {"Field": "field_id", "Crop": "class", "Acres": "acres"}
+            if view == "Crops":
+                field_map(rd, fields=P, fill=fill_by_category(P, "class", colors, alpha=200), background=bg,
+                          tooltip=tip, height=500, key=f"ov_map_{S['key']}",
+                          alt=f"Fields coloured by crop, {S['name']}")
+                legend([(c, colors[c]) for c in by.index])
+            elif view == "Greenness":
+                with st.spinner("Preparing the year's greenness image (first time only)…"):
+                    sp = season_products(str(rd), mtime(rd / "s2_cube.npz"))
+                field_map(rd, fields=P, background=sp["peak_ndvi"], tooltip=tip, height=500,
+                          key="ov_map_ndvi", outline=(40, 40, 40, 140), alt="Peak greenness of the year")
+                ramp_legend(GREENS, 0.05, 0.9, "Peak greenness of the year", low="bare soil", high="dense crop")
+            else:
+                field_map(rd, fields=P, background=bg, tooltip=tip, height=500, key="ov_map_rgb",
+                          alt="Satellite image of the season with field outlines")
+                note("Cloud-free Sentinel-2 image of the season; white lines are the field boundaries.")
+        with right:
+            d = by.reset_index().rename(columns={"class": "crop"})
+            d["crop"] = d.crop.where(d.crop.isin(crops), OTHER_LABEL)
+            d = d.groupby("crop", as_index=False).agg(acres=("acres", "sum"), fields=("fields", "sum"))
+            order = crops + ([OTHER_LABEL] if OTHER_LABEL in set(d.crop) else [])
+            d["share"] = d.acres / d.acres.sum()
+            st.markdown(f"**Acres by crop, {S['name']}**")
+            ranked_bars(d, "crop", "acres", {**CROP_COLORS, OTHER_LABEL: OTHER_COLOR}, order=order,
+                        tooltip=[alt.Tooltip("crop:N", title="Crop"),
+                                 alt.Tooltip("acres:Q", format=",.0f", title="Acres"),
+                                 alt.Tooltip("fields:Q", format=",", title="Fields"),
+                                 alt.Tooltip("share:Q", format=".0%", title="Share")],
+                        alt_text=f"Acres per crop, {S['name']}")
+            note(f"Each field's crop as read from the satellite, added up. '{OTHER_LABEL}' joins the map's "
+                 "'Not cropped' (bare or fallow) and 'Unfamiliar crop' (outside the survey, such as gram, fodder "
+                 "or orchards).")
+            acc = S["model"].get("local") or {}
+            if acc:
+                st.badge(f"{acc['overall_accuracy']:.0%} right on {acc['n']:,} surveyed {acc['district']} fields",
+                         icon=":material/verified:", color="green",
+                         help="The model was trained without this district's survey fields, then tested on them.")
+
+    # ------------------------------------------------------------------ crop calendar (real field data)
+    cal = croptype_view.crop_calendar(summ, preds, fields)
+    if not cal.empty:
+        with st.container(border=True):
+            st.subheader("When each crop is in the ground", anchor=False)
+            st.altair_chart(croptype_view.calendar_chart(cal), alt="Months each crop is green in these fields")
+            note("Bars show the months each crop's fields are green (above half their peak greenness) in this "
+                 "year's images; the dot marks the greenest month. Harvest follows the end of each bar.")
+
+    # ------------------------------------------------------------------ next step
+    sample_n = sum((rf["strata"] or {}).get("allocation", {}).values())
+    with st.container(border=True):
+        a, b = st.columns([4, 1], vertical_alignment="center")
+        a.markdown(f":material/directions_walk: **Next: check {sample_n} points on the ground.** Until VGreen "
+                   "staff confirm the crop at these points, the acres above are map counts, not final acreage."
+                   if sample_n else ":material/directions_walk: **Next: create the field-check sample.**")
+        b.page_link("app_pages/acreage.py", label="Open the field check", icon=":material/arrow_forward:")
+
+# ============================================================================ growth groups only
 else:
-    fields, series, desc, cal = bundle
-
-sample_n = sum((rf["strata"] or {}).get("allocation", {}).values())
-with st.grid(5, gap="small"):
-    st.metric("Fields delineated", f"{len(fields):,}", border=True, height="stretch",
-              help="Field polygons found by Module 1 inside the cropland mask.")
-    st.metric("Cropland mapped", f"{fields['acres'].sum():,.0f} ac", border=True, height="stretch",
-              help=f"{fields['kanal'].sum():,.0f} kanal · {fields['hectares'].sum():,.0f} ha. Geodesic area of "
-                   "all delineated fields; not yet error-adjusted.")
-    st.metric("Median field", f"{fields['acres'].median():.2f} ac", border=True, height="stretch",
-              help=f"{fields['kanal'].median():.1f} kanal. Published Punjab average ≈ 1.2 acres.")
-    if ct:
-        n_crops = len({c for s_ in ct[0]["seasons"] for c in s_["mapped_acres"]})
-        st.metric("Crops identified", n_crops, border=True, height="stretch",
-                  help="Distinct crops mapped over " + " and ".join(s_["name"] for s_ in ct[0]["seasons"]) +
-                       " by the model trained on the ADB crop-type survey (Module 2).")
-    else:
-        st.metric("Crop groups", len(desc) if desc is not None else "–", border=True, height="stretch",
-                  help="Groups of fields with the same seasonal growth pattern (change k in the sidebar).")
-    st.metric("Field-check points", sample_n or "–", border=True, height="stretch",
-              help="Stratified random points for VGreen staff to verify (Module 3).")
-
-left, right = st.columns([3, 2], gap="medium")
-with left, st.container(border=True):
-    with st.container(horizontal=True, vertical_alignment="center"):
-        st.subheader("Map", anchor=False)
-        opts = (["Crop types"] if ct else []) + ["Crop groups", "Peak greenness", "Satellite"]
-        view = st.segmented_control("Map layer", opts, default=opts[0], key="ov_view", label_visibility="collapsed")
-    view = view or opts[0]
-    sp = season_products(str(rd), mtime(rd / "s2_cube.npz")) if (rd / "s2_cube.npz").exists() else None
-    tooltip = {"Field": "field_id", "Acres": "acres", "Kanal": "kanal"}
-    if desc is not None:
-        tooltip |= {"Group": "label", "Pattern": "pattern", "Peak": "NDVI_peak_date"}
-    if view == "Crop types" and ct:
-        summ, preds = ct
-        S = next(x for x in summ["seasons"] if x["key"] == summ.get("map_season", summ["seasons"][-1]["key"]))
-        P = preds[S["key"]].merge(fields[["field_id", "acres", "kanal"]], on="field_id")
-        P["class"] = P.apply(croptype_view.display_class, axis=1)
-        colors = {**CROP_COLORS, **STATUS_COLORS}
-        field_map(rd, fields=P, fill=fill_by_category(P, "class", colors, alpha=190), background=sp and sp["rgb_year"],
-                  tooltip={"Field": "field_id", "Crop": "class", "Acres": "acres", "Kanal": "kanal"}, height=520,
-                  key=f"ov_map_ct_{S['key']}", alt=f"Fields coloured by identified crop, {S['name']}")
-        order = P.groupby("class")["acres"].sum().sort_values(ascending=False).index
-        legend([(c, colors.get(c, "#999")) for c in order], title=S["name"])
-    elif view == "Crop groups" and desc is not None:
-        colors = dict(zip(desc["label"], desc["color"]))
-        field_map(rd, fields=fields, fill=fill_by_category(fields, "label", colors), tooltip=tooltip,
-                  background=sp and sp["rgb_year"], height=520, key="ov_map",
-                  alt="Fields coloured by crop group over the satellite image")
-        legend([(f"{r.label} · {r.pattern}", r.color) for r in desc.itertuples()])
-    elif view == "Peak greenness" and sp:
-        field_map(rd, fields=fields, background=sp["peak_ndvi"], tooltip=tooltip, height=520, key="ov_map_ndvi",
-                  outline=(40, 40, 40, 140), alt="Peak NDVI of the season with field outlines")
-        ramp_legend(GREENS, 0.05, 0.9, "Peak NDVI (90th percentile of the season)")
-    else:
-        field_map(rd, fields=fields, background=sp and sp["rgb_year"], tooltip=tooltip, height=520,
-                  key="ov_map_rgb", alt="Sentinel-2 true-colour composite with field outlines")
-        st.caption("Sentinel-2 true-colour composite of the season's clear dates; white lines = delineated fields.")
-
-with right, st.container(border=True, height="stretch"):
-    st.subheader("Where the acres are", anchor=False)
-    if ct:
-        rows = []
-        for S in ct[0]["seasons"]:
-            for c, a in S["mapped_acres"].items():
-                rows.append(dict(season=S["name"], crop=c, acres=a))
-            other = sum(v for k, v in S["status_acres"].items() if k != "ok")
-            rows.append(dict(season=S["name"], crop="Unrecognised / not cropped", acres=other))
-        d = pd.DataFrame(rows)
-        colors = {**CROP_COLORS, "Unrecognised / not cropped": STATUS_COLORS["Not cropped"]}
-        xmax = float(d.acres.max()) * 1.15
-        for season_name, g in d.groupby("season", sort=False):
-            order = g[g.crop != "Unrecognised / not cropped"].sort_values("acres", ascending=False).crop.tolist()
-            order += ["Unrecognised / not cropped"]
-            st.markdown(f"**{season_name}**")
-            bars = alt.Chart(g).mark_bar(cornerRadiusEnd=3, height=14).encode(
-                x=alt.X("acres:Q", title=None, scale=alt.Scale(domain=[0, xmax]), axis=alt.Axis(gridOpacity=0.4)),
-                y=alt.Y("crop:N", sort=order, title=None, axis=alt.Axis(labelLimit=160)),
-                color=alt.Color("crop:N", scale=alt.Scale(domain=order, range=[colors.get(c, "#999") for c in order]),
-                                legend=None),
-                tooltip=["season:N", "crop:N", alt.Tooltip("acres:Q", format=",.0f")])
-            text = bars.mark_text(align="left", dx=4, fontSize=11).encode(text=alt.Text("acres:Q", format=",.0f"),
-                                                                          color=alt.value("#475569"))
-            st.altair_chart((bars + text).properties(height=22 * len(order) + 20),
-                            alt=f"Mapped acres per crop, {season_name}")
-        st.caption("Rabi = winter season (Oct–Apr), Kharif = summer season (May–Nov). Crop details and accuracy "
-                   "on the *2 · Crop identification* page.")
-    elif desc is None:
-        st.caption("Crop groups appear after the `crop` stage.")
-    else:
-        d = desc.assign(pct=(desc["share"] * 100).round(0).astype(int).astype(str) + " %",
-                        ac=desc["acres"].round(0))
-        y = alt.Y("label:N", title=None, sort=desc["label"].tolist(), axis=alt.Axis(labelFontWeight="bold"))
-        bars = alt.Chart(d).mark_bar(cornerRadiusEnd=4, height=22).encode(
-            x=alt.X("acres:Q", title="Mapped acres (unadjusted)", axis=alt.Axis(gridOpacity=0.4)), y=y,
-            color=alt.Color("label:N", scale=alt.Scale(domain=d["label"].tolist(), range=d["color"].tolist()),
-                            legend=None),
-            tooltip=[alt.Tooltip("label:N", title="Group"), alt.Tooltip("pattern:N", title="Pattern"),
-                     alt.Tooltip("fields:Q", title="Fields", format=","),
-                     alt.Tooltip("acres:Q", title="Acres", format=",.0f"), alt.Tooltip("pct:N", title="Share")])
-        text = bars.mark_text(align="left", dx=6, fontSize=12).encode(
-            text=alt.Text("ac:Q", format=",.0f"), color=alt.value("#475569"))
-        st.altair_chart((bars + text).properties(height=50 + 44 * len(d)),
-                        alt="Mapped acres per crop group")
-        for r in desc.itertuples():
-            with st.container(border=True):
-                with st.container(horizontal=True, vertical_alignment="center"):
-                    st.html(f"<span style='display:inline-block;width:14px;height:14px;border-radius:4px;"
-                            f"background:{r.color}'></span>", width="content")
-                    st.markdown(f"**{r.label}** · {r.pattern}")
-                st.caption(f"{r.fields:,} fields · {r.acres:,.0f} acres ({r.share:.0%}) · "
-                           f"peak in {r.peak_month} (NDVI {r.peak_ndvi:.2f}) · median field {r.median_acres:.2f} ac")
-
-if desc is not None:
-    c1, c2 = st.columns(2, gap="medium")
-    with c1, st.container(border=True, height="stretch"):
-        st.subheader("Growth through the season", anchor=False)
-        st.caption("Mean NDVI of each group's fields (band = ±1 SD). Rabi crops peak Feb–Mar and are "
-                   "harvested Apr–May; kharif crops peak Aug–Oct.")
-        st.altair_chart(profile_chart(fields, series, desc, height=280), alt="Mean NDVI per crop group over the season")
-    with c2, st.container(border=True, height="stretch"):
-        st.subheader("Crop calendar", anchor=False)
-        st.caption("Green-up → harvest window of each group (half-maximum of its NDVI curve); ◆ = peak.")
-        st.altair_chart(calendar_chart(cal, desc), alt="Growing windows of each crop group")
-
-st.caption("Acres here are map counts. Final acreage with a 95 % confidence interval comes from the field-check "
-           "sample on the *3 · Acreage & supply* page.")
+    bundle = crop_bundle(rd)
+    answer(f"{len(fields):,} fields mapped across {total_acres:,.0f} acres", facts)
+    st.info("Crop names appear after the pipeline's crop-type step: "
+            "`python -m cropacre.pipeline --config <config> --stages croptype sample`. Until then fields are "
+            "grouped by growth pattern only.", title="Crop types not run for this season",
+            icon=":material/info:")
+    if bundle is not None:
+        f, series, desc, cal = bundle
+        with st.container(border=True):
+            st.subheader("Growth-pattern groups", anchor=False)
+            left, right = st.columns([3, 2], gap="medium")
+            colors = dict(zip(desc["label"], desc["color"]))
+            with left:
+                field_map(rd, fields=f, fill=fill_by_category(f, "label", colors),
+                          background=season_image(str(rd), mtime(rd / "rgb.png")), height=500, key="ov_map_groups",
+                          tooltip={"Field": "field_id", "Group": "label", "Pattern": "pattern", "Acres": "acres"},
+                          alt="Fields coloured by growth-pattern group")
+                legend([(f"{r.label}: {r.pattern}", r.color) for r in desc.itertuples()])
+            with right:
+                ranked_bars(desc[["label", "acres"]].rename(columns={"label": "group"}), "group", "acres", colors,
+                            order=desc["label"].tolist(),
+                            tooltip=[alt.Tooltip("group:N", title="Group"),
+                                     alt.Tooltip("acres:Q", format=",.0f", title="Acres")],
+                            alt_text="Acres per growth-pattern group")
+                note("Groups share a growth curve; they are not crop names.")

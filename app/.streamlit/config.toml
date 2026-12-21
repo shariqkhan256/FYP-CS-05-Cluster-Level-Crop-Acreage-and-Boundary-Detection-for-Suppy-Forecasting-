@@ -1,66 +1,69 @@
-# Dashboard theme (script-level config: applies whenever app/streamlit_app.py is run).
-# Based on Streamlit's bundled "dense-dashboard" template, re-tinted with an agricultural green
-# accent. Chart categorical colours are the validated colour-blind-safe order from the dataviz
-# reference palette, the same order the maps use for crop groups (app/viz.py: GROUP_COLORS).
+# CropAcre theme: "Field ledger" (docs/design/DESIGN_SYSTEM.md).
+# Script-level config: applies whenever app/streamlit_app.py is run.
+#
+# Every colour here is a semantic token from app/viz.py (TOKENS); keep the two in step.
+# Text pairs are WCAG AA or better on their surface (contrast measured, see DESIGN_SYSTEM.md).
+# Chart categorical colours are the validated colour-blind-safe order of the dataviz reference
+# palette; crops keep a fixed slot each (viz.CROP_COLORS), never one assigned by rank.
 
 [theme]
+base = "light"
+font = "'Atkinson Hyperlegible Next':https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible+Next:wght@400;500;600;700&display=swap"
+headingFont = "'Atkinson Hyperlegible Next':https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible+Next:wght@600;700&display=swap"
+codeFont = "'Atkinson Hyperlegible Mono':https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible+Mono:wght@400;500&display=swap"
+baseFontSize = 15
+headingFontSizes = ["30px", "21px", "17px", "15px", "14px", "13px"]
+headingFontWeights = [700, 700, 600, 600, 600, 600]
+metricValueFontSize = "28px"
+metricValueFontWeight = 600
+baseRadius = "10px"
+buttonRadius = "8px"
 showWidgetBorder = true
 showSidebarBorder = true
-baseRadius = "8px"
-buttonRadius = "8px"
-font = "'Inter':https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
-headingFont = "'Inter':https://fonts.googleapis.com/css2?family=Inter:wght@600;700&display=swap"
-baseFontSize = 14
-headingFontSizes = ["28px", "21px", "17px", "15px", "14px", "12px"]
-headingFontWeights = [700, 650, 600, 600, 500, 500]
-metricValueFontSize = "26px"
 linkUnderline = false
-paddingTop = "1rem"
+paddingTop = "1.25rem"
 paddingBottom = "3rem"
 
-[theme.light]
-primaryColor = "#15803D"
-backgroundColor = "#FFFFFF"
-secondaryBackgroundColor = "#F3F6F2"
-codeBackgroundColor = "#F3F6F2"
-textColor = "#14201A"
-linkColor = "#15803D"
-borderColor = "#D5DDD6"
-greenColor = "#15803D"
-grayColor = "#64748B"
-chartCategoricalColors = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
-dataframeBorderColor = "#D5DDD6"
-dataframeHeaderBackgroundColor = "#EAF0E9"
-dataframeHeaderTextColor = "#14201A"
+# surfaces and ink
+backgroundColor = "#FFFFFF"            # paper
+secondaryBackgroundColor = "#EEF2EC"   # sage-100
+textColor = "#1B2A22"                  # loam-900  (14.99:1 on paper)
+borderColor = "#DCE3DA"                # sage-200
+codeBackgroundColor = "#EEF2EC"
+codeTextColor = "#1B2A22"
 
-[theme.dark]
-primaryColor = "#22C55E"
-backgroundColor = "#0E1512"
-secondaryBackgroundColor = "#17211C"
-codeBackgroundColor = "#17211C"
-textColor = "#EEF3EF"
-linkColor = "#4ADE80"
-borderColor = "#2A3830"
-greenColor = "#4ADE80"
-grayColor = "#94A3B8"
-chartCategoricalColors = ["#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23", "#9887ef", "#eb6263"]
-dataframeBorderColor = "#2A3830"
-dataframeHeaderBackgroundColor = "#17211C"
-dataframeHeaderTextColor = "#EEF3EF"
+# brand
+primaryColor = "#1F6B3A"               # canal-700 (6.52:1; white button text)
+linkColor = "#1F6B3A"
+
+# semantic palette (badges, coloured text, alerts)
+greenColor = "#1F6B3A"
+greenTextColor = "#1F6B3A"
+greenBackgroundColor = "#E3EFE6"
+orangeColor = "#8A5A00"                # harvest-gold-700, also "simulated / waiting" states
+orangeTextColor = "#7A4F00"
+orangeBackgroundColor = "#F8EDD6"
+redColor = "#B42318"
+redTextColor = "#B42318"
+blueColor = "#1B64BE"
+blueTextColor = "#1B64BE"
+grayColor = "#4F5B54"                  # loam-700
+grayTextColor = "#4F5B54"              # notes / captions via viz.note() (7.1:1 on paper, 6.27:1 on sage)
+grayBackgroundColor = "#EEF2EC"
+
+# charts and tables
+chartCategoricalColors = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
+chartSequentialColors = ["#f7fcf5", "#e5f5e0", "#c7e9c0", "#a1d99b", "#74c476", "#41ab5d", "#238b45", "#006d2c", "#00532a", "#00441b"]
+dataframeBorderColor = "#DCE3DA"
+dataframeHeaderBackgroundColor = "#EEF2EC"
+dataframeHeaderTextColor = "#1B2A22"
 
 [theme.sidebar]
-paddingTop = "1rem"
-
-[theme.light.sidebar]
-backgroundColor = "#F3F6F2"
+backgroundColor = "#EEF2EC"
 secondaryBackgroundColor = "#FFFFFF"
-textColor = "#14201A"
-borderColor = "#D5DDD6"
-primaryColor = "#15803D"
-
-[theme.dark.sidebar]
-backgroundColor = "#0A100D"
-secondaryBackgroundColor = "#17211C"
-textColor = "#EEF3EF"
-borderColor = "#2A3830"
-primaryColor = "#22C55E"
+textColor = "#1B2A22"
+borderColor = "#DCE3DA"
+primaryColor = "#1F6B3A"
+linkColor = "#1F6B3A"
+grayTextColor = "#4F5B54"
+paddingTop = "1rem"
