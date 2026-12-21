@@ -1,14 +1,16 @@
+"""Acreage & supply: the map count now, corrected acres with a 95 % range once the field check is in, then the
+harvest supply. Real data only: corrected acres come from the area's field-check answers, never from a
+simulation."""
+
 import altair as alt
-import numpy as np
 import pandas as pd
-import pydeck as pdk
 import streamlit as st
 
 from common import load_table, mtime, require_run, run_files
-from viz import (BLUES, CROP_COLORS, LETTERS, OTHER_COLOR, OTHER_LABEL, OUTSIDE_COLOR, TOKENS, UNASSIGNED, answer, field_map,
-                 fill_by_category, group_color, hex_rgb, legend, note, season_image)
+import croptype_view
+import fieldcheck as fc
+from viz import BLUES, CROP_COLORS, TOKENS, answer, empty_state, note
 
-from cropacre import units
 from cropacre.acreage.estimator import stratified_area_estimate
 from cropacre.acreage.supply import harvest_curve, supply_projection
 
@@ -16,268 +18,210 @@ rd = require_run()
 rf = run_files(rd)
 strata, cfg = rf["strata"], rf["cfg"]
 fields = load_table(str(rd / "fields_crop.gpkg"), mtime(rd / "fields_crop.gpkg"))
-if fields is None or strata is None or not (rd / "reference_sample.csv").exists():
-    st.warning("Run the pipeline's `sample` stage first.", title="No sample design yet")
+if fields is None:
+    empty_state("No crop map yet", "Acres are counted from the crop map, which the pipeline builds after the field "
+                "boundaries. Follow this area's progress under Areas.", icon="pending", page="app_pages/areas.py",
+                label="Open Areas")
     st.stop()
+cur = croptype_view.current(rd)
+sheet = fc.load_sheet(rd)
 
 
-def stratum_name(s: str) -> str:
-    if s.startswith("cluster_") and s[8:].lstrip("-").isdigit():
-        i = int(s[8:])
-        return f"Group {LETTERS[i]}" if 0 <= i < len(LETTERS) else s
-    return {"non_field": "Outside fields"}.get(s, s)
+def both(items: list[str], word: str = "and") -> str:
+    xs = [x.lower() for x in items]
+    return xs[0] if len(xs) == 1 else ", ".join(xs[:-1]) + f" {word} {xs[-1]}"
 
+# ------------------------------------------------------------------ corrected estimate, if the field check allows
+est, why_not = None, None
+if sheet is None or strata is None:
+    why_not = "no sample"
+else:
+    ref = sheet[fc.checked(sheet)]
+    if ref.empty:
+        why_not = "no answers"
+    else:
+        try:
+            est = stratified_area_estimate(ref["stratum"].values, ref["reference_crop"].astype(str).values,
+                                           strata["areas_m2"])
+        except ValueError:
+            per = ref.groupby("stratum").size().reindex(list(strata["areas_m2"]), fill_value=0)
+            why_not = "short: " + ", ".join(fc.stratum_name(s) for s in per[per < 2].index)
+summ_est = None
+if est is not None:
+    summ_est = est.summary("acres").reset_index().rename(columns={"index": "class"})
+    summ_est["class_name"] = summ_est["class"].map(fc.stratum_name)
 
-def stratum_color(s: str) -> str:
-    if s.startswith("cluster_") and s[8:].lstrip("-").isdigit():
-        return group_color(int(s[8:]))
-    if s in CROP_COLORS:
-        return CROP_COLORS[s]
-    return {OTHER_LABEL: OTHER_COLOR, "non_field": OUTSIDE_COLOR}.get(s, UNASSIGNED)
+# ------------------------------------------------------------------ answer
+if cur:
+    summ, preds, S = cur
+    P = croptype_view.with_class(preds[S["key"]], fields)
+    by = croptype_view.acres_by_class(P)
+    crops = [c for c in by.index if c in CROP_COLORS]
+if summ_est is not None:
+    top = summ_est[summ_est["class"].isin(CROP_COLORS)].sort_values("adjusted_acres", ascending=False)
+    t = (top if len(top) else summ_est).iloc[0]
+    answer(f"{t.class_name}: {t.adjusted_acres:,.0f} acres (95 % range {t.ci95_low_acres:,.0f}–{t.ci95_high_acres:,.0f})",
+           [("fact_check", f"Corrected with {int(fc.checked(sheet).sum())} ground-checked points")])
+elif cur:
+    answer(f"{S['name']}: {crops[0].lower()} {by.acres[crops[0]]:,.0f} acres on the map",
+           [("pending", "Map counts until the field check is in")])
+else:
+    answer(f"{fields.acres.sum():,.0f} acres of cropland mapped", [("pending", "Crop names need the crop-type step")])
 
-
-def stratum_key(fields: pd.DataFrame) -> pd.Series:
-    """Same rule as cropacre.pipeline.strata_for: crop map if the croptype stage ran, else groups."""
-    if "predicted_crop" in fields and fields["predicted_crop"].notna().any():
-        return fields["predicted_crop"].fillna("unclassified").astype(str)
-    return "cluster_" + fields["cluster"].fillna(-1).astype(int).astype(str)
-
-
-areas = pd.Series(strata["areas_m2"])
-W = areas / areas.sum()
-sample = pd.read_csv(rd / "reference_sample.csv")
-sample["stratum_name"] = sample["stratum"].map(stratum_name)
-
-ref = None
-filled_path = rd / "reference_sample_filled.csv"
-if filled_path.exists():
-    ref = pd.read_csv(filled_path)
-supply_ready = all(cfg.get("supply", {}).get(k) for k in ("yield_per_acre_low", "yield_per_acre_high"))
-n_crops = len([s_ for s_ in areas.index if s_ in CROP_COLORS])
-answer("Final acreage is ready once VGreen checks the sample points" if ref is None else
-       "Acreage corrected with VGreen's ground checks",
-       [("pin_drop", f"{len(sample)} points to check, spread over {len(areas)} map classes"),
-        ("straighten", f"{units.m2_to_acres(areas.sum()):,.0f} acres in the sampled area")])
-note("A map always miscounts a little: some rice gets labelled cotton, some cotton rice. Checking a random sample of "
-     "points on the ground measures those mistakes and corrects the acres, with a 95 % confidence range "
-     "(the Olofsson et al. 2014 method used by FAO and NASA).")
-
-# ----------------------------------------------------------------- workflow tracker (a real sequence)
-steps = [("Map split into classes", True), (f"{len(sample)} sample points made", True),
-         ("Field visit by VGreen", ref is not None), ("Corrected acres", ref is not None),
-         ("Supply forecast", supply_ready)]
-with st.container(horizontal=True, gap="small"):
-    for i, (name, done) in enumerate(steps, 1):
-        st.badge(f"{i}. {name}", icon=":material/check_circle:" if done else ":material/schedule:",
-                 color="green" if done else "gray")
-
-# ----------------------------------------------------------------- sample design
+# ------------------------------------------------------------------ 1. map count
 with st.container(border=True):
-    st.subheader("Where to check", anchor=False)
-    left, right = st.columns([3, 2], gap="medium")
-    with left:
-        fields["stratum"] = stratum_key(fields)
-        fields["stratum_name"] = fields["stratum"].map(stratum_name)
-        fields["point"] = "–"
-        colors = {stratum_name(s): stratum_color(s) for s in areas.index}
-        pts = sample[["sample_id", "stratum_name", "field_id", "lon", "lat"]].copy()
-        pts["field_id"] = pts["field_id"].fillna(-1).astype(int).astype(str).replace("-1", "outside")
-        pts["point"] = "#" + pts["sample_id"].astype(str)
-        pts["color"] = [hex_rgb(colors.get(s, UNASSIGNED)) for s in pts["stratum_name"]]
-        layer = pdk.Layer("ScatterplotLayer", id="points", data=pts, get_position=["lon", "lat"],
-                          get_fill_color="color", get_line_color=[255, 255, 255], stroked=True,
-                          line_width_min_pixels=2, get_radius=22, radius_min_pixels=5, pickable=True)
-        field_map(rd, fields=fields, fill=fill_by_category(fields, "stratum_name", colors, 70),
-                  background=season_image(str(rd), mtime(rd / "rgb.png")), extra_layers=[layer], height=470,
-                  key="a_map",
-                  tooltip={"Point": "point", "Stratum": "stratum_name", "Field": "field_id"},
-                  alt="Field-check sample points over the crop-group strata")
-        legend([(k, v) for k, v in colors.items()], title="Map classes")
-        note("Each dot is one point to visit, coloured by the crop the map shows there.")
-    with right:
-        tbl = pd.DataFrame({"stratum": areas.index, "Map class": [stratum_name(s) for s in areas.index],
-                            "Mapped acres": units.m2_to_acres(areas.values), "Share": (W.values * 100).round(0)})
-        tbl = tbl.merge(sample.groupby("stratum").size().rename("Points").reset_index(), on="stratum", how="left")
-        st.dataframe(tbl.drop(columns="stratum"), hide_index=True, width="stretch",
-                     alt="Map classes, mapped area and sample points",
-                     column_config={"Map class": st.column_config.TextColumn("Map class", width=150),
-                                    "Mapped acres": st.column_config.NumberColumn("Acres", format="%,.0f", width=66),
-                                    "Share": st.column_config.NumberColumn("Share", format="%d%%", width=58),
-                                    "Points": st.column_config.NumberColumn("Points", width=58)})
-        st.markdown("**For VGreen field staff**  \n"
-                    "1. Download the sheet. Each row has a Google Maps link.  \n"
-                    "2. Walk to the point and note the crop growing in that field.  \n"
-                    "3. Write it in the `reference_crop` column (same spelling every time) and upload it below.")
-        with st.container(horizontal=True):
-            st.download_button("Field sheet (CSV)", (rd / "reference_sample.csv").read_bytes(), "reference_sample.csv",
-                               mime="text/csv", icon=":material/download:")
-        by_crop = any(s_ in CROP_COLORS for s_ in areas.index)
-        note((f"Classes follow the crop map ({n_crops} crops and '{OTHER_LABEL}'); " if by_crop else
-              "Classes follow the growth-pattern groups; ")
-             + "'Outside fields' catches crops the boundary step missed.")
+    st.subheader("Map count" + (f", {S['name']}" if cur else ""), anchor=False)
+    if cur:
+        local = S["model"].get("local") or {}
+        prec = {r["crop"]: r["precision"] for r in local.get("per_class") or []}
+        d = by.reset_index().rename(columns={"class": "crop"})
+        d["share"] = 100 * d.acres / d.acres.sum()
+        d["trust"] = 100 * d.crop.map(prec)
+        st.dataframe(d[["crop", "acres", "fields", "share", "trust"]], hide_index=True, width="stretch",
+                     alt=f"Mapped acres per crop, {S['name']}", column_config={
+                         "crop": "Crop", "acres": st.column_config.NumberColumn("Acres", format="%,.0f"),
+                         "fields": st.column_config.NumberColumn("Fields", format="%,d"),
+                         "share": st.column_config.NumberColumn("Share", format="%.0f%%"),
+                         "trust": st.column_config.ProgressColumn(
+                             "Right when mapped", format="%.0f%%", width="small",
+                             min_value=0, max_value=100,
+                             help=f"Of the surveyed {local.get('district', 'test')} fields the model mapped as this crop "
+                                  "(model trained without that district), the share that really were. Low means the "
+                                  "map over-counts the crop.")})
+        weak = [c for c in crops if c in prec and prec[c] < 0.5]
+        note("Each field's crop as read from the satellite, added up. A map always miscounts a little, which is "
+             "what the field check corrects."
+             + (f" Treat {both(weak)} with care: in the test, fewer than half the fields mapped as "
+                f"{both(weak, 'or')} really were." if weak else ""))
+    else:
+        empty_state("Crop names not identified yet", "Acres per crop need the crop-type step: "
+                    "`python -m cropacre.pipeline --config <config> --stages croptype sample`.", icon="eco",
+                    border=False)
 
-# ----------------------------------------------------------------- precision planner
-with st.expander("How many points are needed? (precision planner)", icon=":material/tune:"):
-    note("Enter the share of each map class you expect to be the target crop. The expected 95 % CI of the "
-               "target-crop area follows from Olofsson et al. (2014) eq. 10; nothing is simulated.")
-    plan = pd.DataFrame({"Map class": [stratum_name(s) for s in areas.index], "Expected target share": 0.5})
-    plan = st.data_editor(plan, hide_index=True, disabled=["Map class"], key="plan_editor",
-                          column_config={"Expected target share": st.column_config.NumberColumn(
-                              min_value=0.0, max_value=1.0, step=0.05, format="%.2f")})
-    p = plan["Expected target share"].fillna(0).to_numpy()
-    A_ac = units.m2_to_acres(areas.sum())
-    rows = []
-    for n in range(40, 1001, 20):
-        nh = np.maximum(2, np.round(n * W.values))
-        se = np.sqrt(np.sum(W.values ** 2 * p * (1 - p) / (nh - 1)))
-        rows.append(dict(points=n, ci=1.96 * se * A_ac))
-    pl = pd.DataFrame(rows)
-    cur = pl.iloc[(pl.points - len(sample)).abs().argmin()]
-    line = alt.Chart(pl).mark_line(color=BLUES[4], strokeWidth=2.2).encode(
-        x=alt.X("points:Q", title="Total sample points"),
-        y=alt.Y("ci:Q", title="Expected ± acres (95 % CI)", axis=alt.Axis(gridOpacity=0.4)),
-        tooltip=[alt.Tooltip("points:Q", title="Points"), alt.Tooltip("ci:Q", format=",.0f", title="± acres")])
-    dot = alt.Chart(pd.DataFrame([cur])).mark_point(filled=True, size=90, color=TOKENS["ink"]).encode(x="points:Q", y="ci:Q")
-    lab = dot.mark_text(align="left", dx=8, dy=-8, color=TOKENS["ink"]).encode(text=alt.value(f"current design: {len(sample)} points"))
-    st.altair_chart((line + dot + lab).properties(height=240), alt="Expected confidence interval width versus sample size")
-
-# ----------------------------------------------------------------- estimate
+# ------------------------------------------------------------------ 2. corrected acres
 with st.container(border=True):
     st.subheader("Corrected acres", anchor=False)
-    c1, c2 = st.columns([3, 2], vertical_alignment="bottom")
-    up = c1.file_uploader("Upload the filled field sheet (CSV)", type=["csv"],
-                          help="The downloaded sheet with the `reference_crop` column filled in; keep the `stratum` "
-                               "column as it is.")
-    demo = c2.toggle("Preview with a simulated sheet", key="a_demo",
-                     help="Demo only: pretends field staff agreed with the map at 90 % of points. Use it to show the "
-                          "workflow before real field data exists. Never report these numbers.")
-    simulated = False
-    if up is not None:
-        ref = pd.read_csv(up)
-    elif ref is None and demo:
-        rng = np.random.default_rng(1)
-        ref = sample.copy()
-        lab = ref["stratum"].astype(str).copy()  # stratum codes, so classes line up with map strata
-        flip = rng.random(len(ref)) < 0.10
-        choices = sorted(lab.unique())
-        lab[flip] = [rng.choice([c for c in choices if c != v]) for v in lab[flip]]
-        ref["reference_crop"] = lab
-        simulated = True
-    if ref is None:
-        st.info("Waiting for the filled field sheet from VGreen. Acreage is only reported once ground checks "
-                "exist, because the map alone cannot tell how much it over- or under-counts.",
-                title="No ground checks yet", icon=":material/hourglass_empty:")
-        st.stop()
-    if simulated:
-        st.warning("These numbers come from a **simulated** field sheet (90 % agreement). They demonstrate the "
-                   "method only and must not be reported.", title="Simulated preview", icon=":material/science:")
-    ref = ref[ref["reference_crop"].notna() & (ref["reference_crop"].astype(str).str.strip() != "")].copy()
-    ref["reference_crop"] = ref["reference_crop"].astype(str).str.strip()
-    try:
-        est = stratified_area_estimate(ref["stratum"].values, ref["reference_crop"].values, strata["areas_m2"])
-    except ValueError as exc:
-        st.error(str(exc), title="Not enough reference points")
-        st.stop()
-    summ = est.summary("acres").reset_index().rename(columns={"index": "class"})
-    summ["class_name"] = summ["class"].map(lambda c: stratum_name(c) if c in areas.index else c)
-    crops = summ["class"].tolist()
-    target = cfg.get("crop", {}).get("target_crop")
-    crop = st.selectbox("Crop", crops, index=crops.index(target) if target in crops else 0,
-                        format_func=lambda c: stratum_name(c) if c in areas.index else c)
-    r = summ.set_index("class").loc[crop]
-    tag = " (simulated)" if simulated else ""
-    with st.grid(4, gap="small"):
-        st.metric(f"Adjusted area{tag}", f"{r.adjusted_acres:,.0f} ac", border=True, height="stretch",
-                  help=f"Map count was {r.mapped_acres:,.0f} acres.")
-        st.metric("95 % confidence interval", f"{r.ci95_low_acres:,.0f} – {r.ci95_high_acres:,.0f}", border=True,
-                  height="stretch")
-        st.metric("Precision", f"± {100 * 1.96 * r.se_acres / max(r.adjusted_acres, 1e-9):.0f} %", border=True,
-                  height="stretch")
-        st.metric("Overall map accuracy", f"{est.overall_accuracy:.0%}", border=True, height="stretch",
-                  help=f"± {1.96 * est.overall_se:.1%} (95 % CI)")
-    c1, c2 = st.columns([3, 2], gap="medium")
-    with c1:
-        long = summ.melt(id_vars=["class_name", "ci95_low_acres", "ci95_high_acres"],
-                         value_vars=["mapped_acres", "adjusted_acres"], var_name="kind", value_name="acres")
-        long["kind"] = long["kind"].map({"mapped_acres": "Map count", "adjusted_acres": "Adjusted (with 95 % CI)"})
-        y = alt.Y("class_name:N", title=None, axis=alt.Axis(labelFontWeight="bold"))
-        bars = alt.Chart(long).mark_bar(cornerRadiusEnd=4, height=14).encode(
-            x=alt.X("acres:Q", title=f"Acres{tag}", axis=alt.Axis(gridOpacity=0.4)), y=y, yOffset=alt.YOffset("kind:N", sort=["Map count", "Adjusted (with 95 % CI)"]),
-            color=alt.Color("kind:N", title=None, legend=alt.Legend(orient="top"),
-                            scale=alt.Scale(domain=["Map count", "Adjusted (with 95 % CI)"],
-                                            range=[BLUES[3], BLUES[7]])),
-            tooltip=[alt.Tooltip("class_name:N", title="Class"), alt.Tooltip("kind:N", title=""),
-                     alt.Tooltip("acres:Q", format=",.0f")])
-        err = alt.Chart(summ).mark_errorbar(ticks=True, thickness=2, color=TOKENS["ink"]).encode(
+    if est is None:
+        msg = {"no sample": "The field-check sample hasn't been drawn yet (the pipeline's `sample` step).",
+               "no answers": f"None of the {len(sheet) if sheet is not None else 0} sample points has been checked "
+                             "yet."}.get(why_not, "Each map class needs at least two checked points; still short in: "
+                                                  f"{why_not[7:] if why_not else ''}.")
+        empty_state("Waiting for the field check",
+                    msg + " Corrected acres, with a 95 % range, appear here as soon as enough points are checked. "
+                    "The map alone can't tell how much it over- or under-counts.", icon="hourglass_empty",
+                    page="app_pages/field_check.py", label="Open the field check", border=False)
+    else:
+        map_season = croptype_view.default_season(cur[0]) if cur else None
+        if cur and map_season["key"] != S["key"]:
+            st.info(f"The field check was drawn on the {map_season['name']} crop map, so corrected acres are for "
+                    f"{map_season['name']}.", icon=":material/info:")
+        options = summ_est["class"].tolist()
+        target = cfg.get("crop", {}).get("target_crop")
+        crop = st.selectbox("Crop", options, index=options.index(target) if target in options else 0,
+                            format_func=fc.stratum_name, key="ac_crop")
+        r = summ_est.set_index("class").loc[crop]
+        with st.grid(4, gap="small"):
+            st.metric("Corrected acres", f"{r.adjusted_acres:,.0f}", border=True, height="stretch",
+                      help=f"The map counted {r.mapped_acres:,.0f} acres.")
+            st.metric("95 % range", f"{r.ci95_low_acres:,.0f} – {r.ci95_high_acres:,.0f}", border=True,
+                      height="stretch")
+            st.metric("Precision", f"± {100 * 1.96 * r.se_acres / max(r.adjusted_acres, 1e-9):.0f} %", border=True,
+                      height="stretch")
+            st.metric("Map accuracy", f"{est.overall_accuracy:.0%}", border=True, height="stretch",
+                      help=f"± {1.96 * est.overall_se:.1%} (95 %), from the checked points.")
+        long = summ_est.melt(id_vars=["class_name"], value_vars=["mapped_acres", "adjusted_acres"], var_name="kind",
+                             value_name="acres")
+        long["kind"] = long["kind"].map({"mapped_acres": "Map count", "adjusted_acres": "Corrected (95 % range)"})
+        y = alt.Y("class_name:N", title=None, axis=alt.Axis(labelColor=TOKENS["ink"], labelLimit=200))
+        bars = alt.Chart(long).mark_bar(cornerRadiusEnd=4, height=12).encode(
+            x=alt.X("acres:Q", title="Acres", axis=alt.Axis(gridColor=TOKENS["grid"], labelColor=TOKENS["muted"])),
+            y=y, yOffset=alt.YOffset("kind:N", sort=["Map count", "Corrected (95 % range)"]),
+            color=alt.Color("kind:N", title=None, legend=alt.Legend(orient="top", labelColor=TOKENS["ink"]),
+                            scale=alt.Scale(domain=["Map count", "Corrected (95 % range)"], range=[BLUES[2], BLUES[7]])),
+            tooltip=[alt.Tooltip("class_name:N", title="Class"), alt.Tooltip("kind:N", title=" "),
+                     alt.Tooltip("acres:Q", format=",.0f", title="Acres")])
+        err = alt.Chart(summ_est).mark_errorbar(ticks=True, thickness=2, color=TOKENS["ink"]).encode(
             x=alt.X("ci95_low_acres:Q", title=""), x2="ci95_high_acres:Q", y=y)
-        st.altair_chart((bars + err).properties(height=60 + 60 * len(summ)),
-                        alt="Map count versus error-adjusted acres with 95 % confidence intervals")
-        note("Light bar: what the map counted. Dark bar: acres after correcting with the ground checks; the black "
-             "whisker is the 95 % range.")
-    with c2:
-        st.dataframe(summ[["class_name", "users_accuracy", "producers_accuracy"]], hide_index=True,
-                     alt="User's and producer's accuracy per class", column_config={
-                         "class_name": "Class",
-                         "users_accuracy": st.column_config.ProgressColumn("User's acc.", format="percent", min_value=0, max_value=1,
-                                                                           help="Of points mapped as this class, share that really are."),
-                         "producers_accuracy": st.column_config.ProgressColumn("Producer's acc.", format="percent", min_value=0, max_value=1,
-                                                                               help="Of points that really are this class, share the map caught.")})
-        cm = est.error_matrix_counts.reset_index().melt(id_vars=est.error_matrix_counts.index.name or "index",
-                                                        var_name="reference", value_name="n")
-        cm.columns = ["map", "reference", "n"]
-        cm["map"] = cm["map"].map(lambda c: stratum_name(c) if c in areas.index else c)
-        cm["reference"] = cm["reference"].map(lambda c: stratum_name(c) if c in areas.index else c)
-        heat = alt.Chart(cm).mark_rect(cornerRadius=3).encode(
-            x=alt.X("reference:N", title="Ground truth", axis=alt.Axis(labelAngle=-30)),
-            y=alt.Y("map:N", title="Map stratum"),
-            color=alt.Color("n:Q", scale=alt.Scale(range=[BLUES[0], BLUES[7]]), legend=None),
-            tooltip=["map", "reference", "n"])
-        txt = heat.mark_text(fontSize=12).encode(text="n:Q", color=alt.condition("datum.n > 40", alt.value("white"),
-                                                                                  alt.value(TOKENS["ink"])))
-        st.altair_chart((heat + txt).properties(height=200), alt="Error matrix of sample counts")
+        st.altair_chart((bars + err).properties(height=40 + 44 * len(summ_est)),
+                        alt="Map count against corrected acres with 95 % ranges")
+        note("Light bar: what the map counted. Dark bar: acres after correcting with the ground checks; the whisker is "
+             "the 95 % range (Olofsson et al. 2014, the method FAO and NASA use).")
+        with st.expander("Map accuracy per class (from the checked points)", icon=":material/fact_check:"):
+            st.dataframe(summ_est[["class_name", "users_accuracy", "producers_accuracy"]], hide_index=True,
+                         width="stretch", alt="User's and producer's accuracy per class", column_config={
+                             "class_name": "Class",
+                             "users_accuracy": st.column_config.ProgressColumn(
+                                 "Right when the map says it", format="percent", min_value=0, max_value=1),
+                             "producers_accuracy": st.column_config.ProgressColumn(
+                                 "Found by the map", format="percent", min_value=0, max_value=1)})
 
-# ----------------------------------------------------------------- supply
+# ------------------------------------------------------------------ 3. supply
 with st.container(border=True):
     st.subheader("Supply forecast", anchor=False)
-    note("When the crop comes off the fields: each field's own green-up date plus VGreen's days to harvest. How much: "
-         "corrected acres times VGreen's yield range. Yields come from VGreen; nothing is assumed.")
-    sc = cfg.get("supply", {})
-    unit = sc.get("yield_unit", "maund")
-    with st.form("supply"):
-        c1, c2, c3, c4 = st.columns(4)
-        dmin = c1.number_input("Days green-up → harvest (min)", 1, 400, value=sc.get("days_emergence_to_harvest_min"),
-                               placeholder="from VGreen")
-        dmax = c2.number_input("Days green-up → harvest (max)", 1, 400, value=sc.get("days_emergence_to_harvest_max"),
-                               placeholder="from VGreen")
-        ylo = c3.number_input(f"Yield per acre, low ({unit})", 0.0, value=sc.get("yield_per_acre_low"),
-                              placeholder="from VGreen")
-        yhi = c4.number_input(f"Yield per acre, high ({unit})", 0.0, value=sc.get("yield_per_acre_high"),
-                              placeholder="from VGreen")
-        go = st.form_submit_button("Compute supply signal", icon=":material/calculate:", type="primary")
-    if go and None in (dmin, dmax, ylo, yhi):
-        st.warning("All four values must come from VGreen.", title="Missing inputs")
-    elif go:
-        share = (est.error_matrix_counts[crop] / est.error_matrix_counts.sum(axis=1)).to_dict() \
-            if crop in est.error_matrix_counts else {}
-        key = stratum_key(fields)
-        f = fields.assign(w_acres=fields["acres"] * key.map(share).fillna(0))
-        curve = harvest_curve(f[f.w_acres > 0], cfg["season"]["start"], int(dmin), int(max(dmin, dmax)),
-                              weight_col="w_acres")
-        if curve.empty:
-            st.warning("No fields with a detected green-up date carry this crop.")
-        else:
-            proj, tot = supply_projection(curve, r.adjusted_acres, r.ci95_low_acres, r.ci95_high_acres, ylo, yhi)
-            with st.grid(3, gap="small"):
-                st.metric(f"Expected supply{tag}", f"{tot['supply_mid']:,.0f} {unit}", border=True)
-                st.metric("Range", f"{tot['supply_low']:,.0f} – {tot['supply_high']:,.0f}", border=True,
-                          help="95 % area CI × yield range")
-                st.metric("Peak harvest week", tot["peak_week"], border=True)
-            band = alt.Chart(proj).mark_area(opacity=0.2, color=BLUES[4]).encode(
-                x=alt.X("week:T", title=None), y=alt.Y("supply_low:Q", title=f"Weekly supply ({unit})"),
-                y2="supply_high:Q")
-            mid = alt.Chart(proj).mark_line(color=BLUES[4], strokeWidth=2.2, point=True).encode(
-                x="week:T", y="supply_mid:Q",
-                tooltip=[alt.Tooltip("week:T", format="%d %b"), alt.Tooltip("supply_mid:Q", format=",.0f", title="Mid"),
-                         alt.Tooltip("supply_low:Q", format=",.0f", title="Low"),
-                         alt.Tooltip("supply_high:Q", format=",.0f", title="High")])
-            st.altair_chart((band + mid).properties(height=260), alt="Weekly expected harvest supply with range")
+    if est is None:
+        empty_state("Needs corrected acres and VGreen's yields",
+                    "When the crop comes off the fields comes from each field's own green-up date plus VGreen's days "
+                    "to harvest; how much is corrected acres times VGreen's yield range. Nothing is assumed, so this "
+                    "opens once the field check gives corrected acres.", icon="local_shipping", border=False)
+    else:
+        sc = cfg.get("supply", {})
+        unit = sc.get("yield_unit", "maund")
+        note(f"For {fc.stratum_name(crop)}. Days and yields come from VGreen; nothing is assumed.")
+        with st.form("supply"):
+            c1, c2, c3, c4 = st.columns(4)
+            dmin = c1.number_input("Days green-up → harvest (min)", 1, 400,
+                                   value=sc.get("days_emergence_to_harvest_min"), placeholder="from VGreen")
+            dmax = c2.number_input("Days green-up → harvest (max)", 1, 400,
+                                   value=sc.get("days_emergence_to_harvest_max"), placeholder="from VGreen")
+            ylo = c3.number_input(f"Yield per acre, low ({unit})", 0.0, value=sc.get("yield_per_acre_low"),
+                                  placeholder="from VGreen")
+            yhi = c4.number_input(f"Yield per acre, high ({unit})", 0.0, value=sc.get("yield_per_acre_high"),
+                                  placeholder="from VGreen")
+            go = st.form_submit_button("Forecast supply", icon=":material/calculate:", type="primary")
+        if go and None in (dmin, dmax, ylo, yhi):
+            st.warning("All four values must come from VGreen.", title="Missing inputs", icon=":material/edit:")
+        elif go:
+            share = (est.error_matrix_counts[crop] / est.error_matrix_counts.sum(axis=1)).to_dict() \
+                if crop in est.error_matrix_counts else {}
+            key = fc.stratum_key(fields)
+            f = fields.assign(w_acres=fields["acres"] * key.map(share).fillna(0))
+            curve = harvest_curve(f[f.w_acres > 0], cfg["season"]["start"], int(dmin), int(max(dmin, dmax)),
+                                  weight_col="w_acres")
+            if curve.empty:
+                st.warning("No field with a detected green-up date carries this crop.", icon=":material/warning:")
+            else:
+                proj, tot = supply_projection(curve, r.adjusted_acres, r.ci95_low_acres, r.ci95_high_acres, ylo, yhi)
+                with st.grid(3, gap="small"):
+                    st.metric("Expected supply", f"{tot['supply_mid']:,.0f} {unit}", border=True)
+                    st.metric("Range", f"{tot['supply_low']:,.0f} – {tot['supply_high']:,.0f}", border=True,
+                              help="95 % acreage range × yield range")
+                    st.metric("Peak harvest week", tot["peak_week"], border=True)
+                band = alt.Chart(proj).mark_area(opacity=0.2, color=BLUES[4]).encode(
+                    x=alt.X("week:T", title=None), y=alt.Y("supply_low:Q", title=f"Weekly supply ({unit})"),
+                    y2="supply_high:Q")
+                mid = alt.Chart(proj).mark_line(color=BLUES[6], strokeWidth=2, point=True).encode(
+                    x="week:T", y="supply_mid:Q",
+                    tooltip=[alt.Tooltip("week:T", format="%d %b", title="Week"),
+                             alt.Tooltip("supply_mid:Q", format=",.0f", title="Expected"),
+                             alt.Tooltip("supply_low:Q", format=",.0f", title="Low"),
+                             alt.Tooltip("supply_high:Q", format=",.0f", title="High")])
+                st.altair_chart((band + mid).properties(height=260), alt="Weekly expected harvest supply with range")
+
+# ------------------------------------------------------------------ how areas are measured
+with st.expander("How field areas are measured", icon=":material/straighten:"):
+    g = load_table(str(rd / "fields.gpkg"), mtime(rd / "fields.gpkg"))
+    st.markdown(f"Every field is measured on the curved Earth (geodesic) and checked two other ways. The flat-map "
+                f"result differs by **{g.utm_vs_geodesic_pct.abs().mean():.2f} %**, which is the map projection's "
+                f"known scale factor ({g.utm_k2_expected_pct.mean():.3f} %).")
+    if (rd / "area_crosscheck.csv").exists():
+        cc = pd.read_csv(rd / "area_crosscheck.csv")
+        cc["method"] = cc["method"].map({"geodesic": "Curved Earth (used)", "utm": "Flat map (UTM)",
+                                         "raster": "Counting 10 m pixels"}).fillna(cc["method"])
+        st.dataframe(cc, hide_index=True, width="stretch", alt="Total area by measurement method", column_config={
+            "method": st.column_config.TextColumn("Method", width="medium"),
+            "total_m2": st.column_config.NumberColumn("Square metres", format="%,.0f"),
+            "total_acres": st.column_config.NumberColumn("Acres", format="%,.1f"),
+            "diff_vs_geodesic_pct": st.column_config.NumberColumn("Difference", format="%+.3f %%"),
+            "note": st.column_config.TextColumn("Note", width="large")})
+    note(f"Counting 10 m pixels is off by {g.raster_vs_geodesic_pct.abs().mean():.1f} % per field on average (border "
+         "pixels are only partly inside), so acres come from the field outline, not from pixels.")

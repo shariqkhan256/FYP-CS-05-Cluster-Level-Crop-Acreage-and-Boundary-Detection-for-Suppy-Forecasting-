@@ -6,7 +6,7 @@ FYP CS-05, Namal University, with industry partner **VGreen**. This is a working
 2. **Crop identification**: crop type for every field, Rabi and Kharif, from a model trained on **85,618 ground-surveyed fields** of the Asian Development Bank crop-type survey of Pakistan (Ali et al. 2026, Mianwali included). It uses Sentinel-2 greenness, red-edge **chlorophyll** and moisture signatures, and gives calibrated uncertainty (Module 2).
 3. **Error-adjusted cluster acreage with a 95 % confidence interval** and a **supply signal** (Module 3).
 
-All of this is shown on a dashboard built for VGreen's procurement and planning teams.
+All of this is shown on a dashboard built for VGreen's procurement and planning teams, organised by task: **Overview** (the answer, key figures and the season timeline), **Map** (one map with crop, confidence, growth-group, field-size and monthly-image layers, a crop filter and a field inspector), **Acreage & supply**, **Field check** (sample points, a phone visit mode that saves as you go, and upload), **Areas** and **About**. The header sets the area and season for every page and offers PDF, CSV and GeoJSON export. The design research behind it is in [docs/design/PRODUCT_RESEARCH_2026.md](docs/design/PRODUCT_RESEARCH_2026.md).
 
 The literature study and the evidence behind every design choice are in **[docs/research/RESEARCH_ANALYSIS.md](docs/research/RESEARCH_ANALYSIS.md)**, and the crop-identification study is in **[docs/research/CROP_IDENTIFICATION.md](docs/research/CROP_IDENTIFICATION.md)**. Measured results on real data are in **[docs/research/DEMO_RESULTS.md](docs/research/DEMO_RESULTS.md)**. A 2022–2026 literature review, with a ranked list of what to adopt next and the experiments behind the current crop-type ensemble, is in **[docs/research/LITERATURE_REVIEW_2026.md](docs/research/LITERATURE_REVIEW_2026.md)**.
 
@@ -33,7 +33,7 @@ The literature study and the evidence behind every design choice are in **[docs/
           → VGreen field checks → Olofsson (2014) estimator → acres ± 95 % CI → harvest curve × yield range
             │
             ▼
- Dashboard (Streamlit + pydeck): overview · boundaries · crop id · acreage & supply · method
+ Dashboard (Streamlit + pydeck): overview · map · acreage & supply · field check · areas · about
 ```
 
 ## Quick start
@@ -51,7 +51,8 @@ python -m streamlit run app/streamlit_app.py
 # LightGBM + TempCNN ensemble check (~1 h CPU)
 python scripts/croptype_evaluate.py
 
-# 3. after VGreen staff fill reference_crop in runs/<aoi>/reference_sample.csv
+# 3. VGreen staff record crops in the dashboard (Field check → Visit mode, or Upload); the same
+#    answers file also works from the command line
 python -m cropacre.pipeline --config configs/demo_mianwali.yaml --stages estimate \
        --reference runs/demo_mianwali_2025/reference_sample_filled.csv
 
@@ -62,11 +63,11 @@ python -m cropacre.boundary.calibrate --config configs/demo_mianwali.yaml --refe
 python -m pytest tests -q
 ```
 
-To map another area without the command line, open **Project → New area** in the dashboard. Enter a
+To map another area without the command line, open **Areas → Add a new area** in the dashboard. Enter a
 centre point (coordinates or a Google Maps link) and a box size, or draw a box on the satellite map.
 Then pick the year and district and press **Run the pipeline**. The page writes `configs/<name>_<year>.yaml`
 and runs every stage in the background, showing live progress, a Stop button and the log. When the run
-finishes, the area appears in the area picker. One run at a time; the crop-type step needs a few GB of memory.
+finishes, the area appears in the header's area picker and under Areas. One run at a time; the crop-type step needs a few GB of memory.
 
 ## Switching to the VGreen pilot
 

@@ -41,12 +41,25 @@ def run_dir() -> Path | None:
 
 
 def require_run() -> Path:
+    """The area chosen in the header; without one, an empty state that leads to New area."""
     rd = run_dir()
     if rd is None:
-        st.warning("Run `python -m cropacre.pipeline --config configs/demo_mianwali.yaml` first.",
-                   title="No pipeline run found", icon=":material/hourglass_empty:")
+        from viz import empty_state
+
+        empty_state("No area processed yet", "CropAcre shows results once the pipeline has processed an area. "
+                    "Draw or pick one and the dashboard runs every step for you (about 10–40 minutes, mostly "
+                    "satellite downloads).", icon="add_location_alt", page="app_pages/new_area.py",
+                    label="Add an area")
         st.stop()
     return rd
+
+
+@st.cache_data(show_spinner=False)
+def field_centroids(path: str, mt: float) -> pd.DataFrame:
+    """A point inside each field, in lon/lat (for Google Maps links)."""
+    g = gpd.read_file(path)
+    c = g.geometry.representative_point().to_crs(4326)
+    return pd.DataFrame({"field_id": g.field_id.astype(int), "lon": c.x.round(6), "lat": c.y.round(6)})
 
 
 @st.cache_data(show_spinner=False)
@@ -132,17 +145,3 @@ def pipeline_steps(rd: Path) -> list[tuple[str, bool]]:
         ("Field-check sample", (rd / "reference_sample.csv").exists()),
         ("Error-adjusted acreage", (rd / "acreage_estimate.json").exists()),
     ]
-
-
-def k_control(rd: Path):
-    """Crop-groups slider. Its value is copied to a plain session key so it still applies on pages
-    where the slider is not shown (Streamlit drops a widget's state when the widget is not rendered)."""
-    res = load_json(str(rd / "crop_results.json"), mtime(rd / "crop_results.json")) or {}
-    k_default = int(res.get("clustering", {}).get("k", 2))
-    st.session_state.setdefault("k_chosen", k_default)
-    st.session_state.k_slider = st.session_state.k_chosen
-    st.slider("Number of groups", 2, 8, key="k_slider",
-              on_change=lambda: st.session_state.update(k_chosen=st.session_state.k_slider),
-              help=f"Fields are grouped by the shape of their growth curve. The statistical default is "
-                   f"{k_default} groups (best silhouette score); more groups split patterns further, for "
-                   "example early against late sowing. Applies to every page.")

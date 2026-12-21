@@ -67,3 +67,7 @@ primaryColor = "#1F6B3A"
 linkColor = "#1F6B3A"
 grayTextColor = "#4F5B54"
 paddingTop = "1rem"
+
+[client]
+# Viewers (VGreen staff) see no Deploy button or developer menu (docs/design/PRODUCT_RESEARCH_2026.md §3).
+toolbarMode = "minimal"

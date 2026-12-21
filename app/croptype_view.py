@@ -1,4 +1,4 @@
-"""Crop-type section of the Crop identification page (Module 2b)."""
+"""Crop-type results (Module 2b): loading, the chosen season, the field inspector and the model evidence."""
 
 from __future__ import annotations
 
@@ -10,8 +10,7 @@ import pandas as pd
 import streamlit as st
 
 from common import load_json, load_parquet, load_table, mtime
-from viz import (BLUES, CROP_COLORS, OTHER_COLOR, OTHER_LABEL, STATUS_COLORS, TOKENS, field_map, fill_by_category,
-                 fill_by_value, legend, note, answer, ramp_legend, ranked_bars, season_image, selected_field)
+from viz import BLUES, CROP_COLORS, STATUS_COLORS, TOKENS, note, ranked_bars
 
 STATUS_LABEL = {"unfamiliar": "Unfamiliar crop", "not_cropped": "Not cropped", "no_data": "Too cloudy"}
 STATUS_HELP = {
@@ -93,152 +92,57 @@ def crop_calendar(summ: dict, preds: dict, fields: pd.DataFrame) -> pd.DataFrame
     return _calendar(summ, {k: v for k, v in preds.items()}, fields[["field_id", "acres", "kanal"]])
 
 
-def calendar_chart(cal: pd.DataFrame) -> alt.LayerChart:
-    order = (cal.sort_values(["start", "acres"], ascending=[True, False]).drop_duplicates("crop").crop.tolist())
-    y = alt.Y("crop:N", sort=order, title=None,
-              axis=alt.Axis(labelOverlap=False, labelColor=TOKENS["ink"], labelFontSize=13, ticks=False,
-                            domain=False, labelPadding=8, labelLimit=200))
-    x = alt.X("start:T", title=None, axis=alt.Axis(format="%b", tickCount="month", labelColor=TOKENS["muted"],
-                                                     gridColor=TOKENS["grid"], domain=False))
-    tip = [alt.Tooltip("crop:N", title="Crop"), alt.Tooltip("season:N", title="Season"),
-           alt.Tooltip("start:T", format="%b %Y", title="Green from"),
-           alt.Tooltip("end:T", format="%b %Y", title="Green until"),
-           alt.Tooltip("peak:T", format="%b %Y", title="Greenest"),
-           alt.Tooltip("acres:Q", format=",.0f", title="Acres")]
-    seasons = cal.groupby("season").agg(a=("s_start", "min"), b=("s_end", "max")).reset_index()
-    band = alt.Chart(seasons).mark_rect(color=TOKENS["surface-alt"], opacity=0.7).encode(x="a:T", x2="b:T")
-    band_lab = alt.Chart(seasons).mark_text(align="left", baseline="top", dx=6, dy=-14, fontSize=12,
-                                            color=TOKENS["muted"]).encode(x="a:T", y=alt.value(0), text="season:N")
-    bars = alt.Chart(cal).mark_bar(height=14, cornerRadius=4).encode(
-        x=x, x2="end:T", y=y, tooltip=tip,
-        color=alt.Color("crop:N", scale=alt.Scale(domain=order, range=[CROP_COLORS.get(c, "#999") for c in order]),
-                        legend=None))
-    peak = alt.Chart(cal).mark_point(filled=True, size=60, color="white", stroke=TOKENS["ink"], strokeWidth=1.5
-                                     ).encode(x="peak:T", y=y, tooltip=tip)
-    return alt.layer(band, band_lab, bars, peak).properties(height=30 * len(order) + 24,
-                                                            padding={"top": 18}).configure_view(stroke=None)
+def default_season(summ: dict) -> dict:
+    key = summ.get("map_season", summ["seasons"][-1]["key"])
+    return next((S for S in summ["seasons"] if S["key"] == key), summ["seasons"][-1])
 
 
-def render(rd: Path):
-    """Crop types: answer, map with field panel, signature check, accuracy, and the model evidence."""
+def current(rd: Path):
+    """(summary, predictions, season) for the season chosen in the header, or None when the crop-type step
+    has not run for this area."""
     loaded = load(rd)
     if loaded is None:
-        st.title("Crop types not identified yet", anchor=False)
-        st.info("Run the pipeline's crop-type step: "
-                "`python -m cropacre.pipeline --config <config> --stages croptype sample`.",
-                title="No crop-type results for this season", icon=":material/info:")
-        return
+        return None
     summ, preds = loaded
-    seasons = {S["name"]: S for S in summ["seasons"]}
-    names = list(seasons)
-    S = seasons[st.session_state.get("ct_season") or names[-1]]
-    fields = load_table(str(rd / "fields_crop.gpkg"), mtime(rd / "fields_crop.gpkg"))
-    P = with_class(preds[S["key"]], fields)
-    by = acres_by_class(P)
-    crops = [c for c in by.index if c in CROP_COLORS]
-    others = [c for c in by.index if c not in CROP_COLORS]
-    total = by.acres.sum()
+    name = st.session_state.get("season")
+    S = next((S for S in summ["seasons"] if S["name"] == name), None) or default_season(summ)
+    return summ, preds, S
+
+
+def signature_chart(P: pd.DataFrame, S: dict, crops: list[str], colors: dict):
+    """Monthly greenness of the fields mapped as each crop against surveyed fields of that crop."""
     mnames = month_names(S["months"])
-    colors = {**CROP_COLORS, **STATUS_COLORS}
-    local = S["model"].get("local") or {}
-
-    # ------------------------------------------------------------ answer
-    top3 = crops[:3]
-    share = by.acres[top3].sum() / total
-    head = (", ".join(c.lower() for c in top3[:-1]) + f" and {top3[-1].lower()}") if len(top3) > 1 else top3[0]
-    facts = [("eco", f"{len(crops)} crops found in {len(P):,} fields")]
-    if local:
-        facts.append(("verified", f"{local['overall_accuracy']:.0%} right on {local['n']:,} surveyed {local['district']} fields"))
-    facts.append(("database", f"Learned from {S['model']['n_train']:,} ground-surveyed fields across Pakistan"))
-    answer(f"{head[0].upper() + head[1:]} cover {share:.0%} of {S['name']}", facts)
-
-    # ------------------------------------------------------------ map + field panel
-    with st.container(border=True):
-        with st.container(horizontal=True, vertical_alignment="center"):
-            st.subheader("Crop map", anchor=False)
-            st.segmented_control("Season", names, default=names[-1], key="ct_season", label_visibility="collapsed")
-            view = st.segmented_control("Colour", ["Crop", "How sure"], default="Crop", key="ct_view",
-                                        label_visibility="collapsed") or "Crop"
-        map_key = f"ct_map_{S['key']}_{view}"
-        picked = selected_field(st.session_state.get(map_key))
-        if picked is not None and picked != st.session_state.get("ct_last_pick"):
-            st.session_state.ct_last_pick = picked
-            st.session_state.ct_field_box = picked
-        left, right = st.columns([3, 2], gap="medium")
-        with left:
-            tip = P.assign(conf=(P.confidence * 100).round(0).astype("Int64").astype(str) + " %",
-                           alts=P["set"].str.replace("|", ", "))
-            if view == "Crop":
-                fill = fill_by_category(tip, "class", colors, alpha=200)
-            else:
-                fill = fill_by_value(tip.fillna({"confidence": 0}), "confidence", 0.3, 1.0, BLUES)
-            field_map(rd, fields=tip, fill=fill, background=season_image(str(rd), mtime(rd / "rgb.png")), height=500,
-                      key=map_key, selectable=True, highlight=st.session_state.get("ct_field_box"),
-                      tooltip={"Field": "field_id", "Crop": "class", "How sure": "conf", "Could also be": "alts",
-                               "Acres": "acres"},
-                      alt=f"Fields coloured by identified crop, {S['name']}")
-            if view == "Crop":
-                legend([(c, colors[c]) for c in crops + others])
-            else:
-                ramp_legend(BLUES, 0.3, 1.0, "How sure the model is", "{:.0%}")
-        with right:
-            fid = st.selectbox("Field number", sorted(P.field_id.astype(int).tolist()), index=None,
-                               key="ct_field_box", placeholder="Pick a field, or click one on the map",
-                               help="Hover the map to see a field's number.")
-            if fid is None:
-                d = by.reset_index().rename(columns={"class": "crop"})
-                d["crop"] = d.crop.where(d.crop.isin(crops), OTHER_LABEL)
-                d = d.groupby("crop", as_index=False).agg(acres=("acres", "sum"), fields=("fields", "sum"))
-                d["share"] = d.acres / d.acres.sum()
-                st.markdown(f"**Acres by crop**")
-                ranked_bars(d, "crop", "acres", {**CROP_COLORS, OTHER_LABEL: OTHER_COLOR},
-                            order=crops + ([OTHER_LABEL] if others else []),
-                            tooltip=[alt.Tooltip("crop:N", title="Crop"),
-                                     alt.Tooltip("acres:Q", format=",.0f", title="Acres"),
-                                     alt.Tooltip("fields:Q", format=",", title="Fields"),
-                                     alt.Tooltip("share:Q", format=".0%", title="Share")],
-                            alt_text=f"Acres per crop, {S['name']}")
-                note("Map counts. Pick a field to see how sure the model is and what else it could be.")
-            else:
-                inspector(P[P.field_id == fid].iloc[0], S, mnames, colors)
-
-    # ------------------------------------------------------------ signature check
-    with st.container(border=True):
-        st.subheader("Do these fields grow like the surveyed ones?", anchor=False)
-        prof = S["model"].get("profiles", {})
-        rows = []
-        for c in crops:
-            sub = P[P["class"] == c]
-            for t, m in enumerate(mnames):
-                rows.append(dict(crop=c, month=m, source="Fields here", ndvi=sub[f"NDVI_m{t}"].mean()))
-                if c in prof:
-                    rows.append(dict(crop=c, month=m, source="Surveyed fields", ndvi=prof[c][t]))
-        d = pd.DataFrame(rows)
-        if len(d):
-            ch = alt.Chart(d).mark_line(strokeWidth=2).encode(
-                x=alt.X("month:N", sort=mnames, title=None,
-                        axis=alt.Axis(labelAngle=0, labelExpr="substring(datum.label, 0, 1)",
-                                      labelColor=TOKENS["muted"])),
-                y=alt.Y("ndvi:Q", title=None, scale=alt.Scale(domain=[0, 0.9]),
-                        axis=alt.Axis(tickCount=3, labelColor=TOKENS["muted"], gridColor=TOKENS["grid"])),
-                color=alt.Color("crop:N", scale=alt.Scale(domain=crops, range=[colors[c] for c in crops]), legend=None),
-                strokeDash=alt.StrokeDash("source:N", title=None, sort=["Fields here", "Surveyed fields"],
-                                          scale=alt.Scale(range=[[1, 0], [4, 3]]),
-                                          legend=alt.Legend(orient="top", symbolType="stroke", symbolStrokeWidth=2,
-                                                            symbolStrokeColor=TOKENS["ink"],
-                                                            labelColor=TOKENS["ink"])),
-                tooltip=[alt.Tooltip("crop:N", title="Crop"), alt.Tooltip("source:N", title="Curve"),
-                         alt.Tooltip("month:N", title="Month"), alt.Tooltip("ndvi:Q", format=".2f", title="Greenness")]
-            ).properties(width=195, height=90).facet(
-                facet=alt.Facet("crop:N", sort=crops, title=None,
-                                header=alt.Header(labelFontWeight="bold", labelFontSize=13, labelColor=TOKENS["ink"])),
-                columns=4, spacing=14)
-            st.altair_chart(ch, alt="Monthly greenness of fields here per crop against surveyed fields of that crop")
-        note(f"Monthly greenness (NDVI), {mnames[0]} to {mnames[-1]}. Solid: fields here mapped as the crop; dashed: "
-             "surveyed fields of that crop (2022-23). Similar shapes mean the crop names are plausible; a shift of a "
-             "few weeks between years is normal.")
-
-    accuracy_section(S, colors)
+    prof = S["model"].get("profiles", {})
+    rows = []
+    for c in crops:
+        sub = P[P["class"] == c]
+        for t, m in enumerate(mnames):
+            rows.append(dict(crop=c, month=m, source="Fields here", ndvi=sub[f"NDVI_m{t}"].mean()))
+            if c in prof:
+                rows.append(dict(crop=c, month=m, source="Surveyed fields", ndvi=prof[c][t]))
+    d = pd.DataFrame(rows)
+    if d.empty:
+        return
+    ch = alt.Chart(d).mark_line(strokeWidth=2).encode(
+        x=alt.X("month:N", sort=mnames, title=None,
+                axis=alt.Axis(labelAngle=0, labelExpr="substring(datum.label, 0, 1)", labelColor=TOKENS["muted"])),
+        y=alt.Y("ndvi:Q", title=None, scale=alt.Scale(domain=[0, 0.9]),
+                axis=alt.Axis(tickCount=3, labelColor=TOKENS["muted"], gridColor=TOKENS["grid"])),
+        color=alt.Color("crop:N", scale=alt.Scale(domain=crops, range=[colors[c] for c in crops]), legend=None),
+        strokeDash=alt.StrokeDash("source:N", title=None, sort=["Fields here", "Surveyed fields"],
+                                  scale=alt.Scale(range=[[1, 0], [4, 3]]),
+                                  legend=alt.Legend(orient="top", symbolType="stroke", symbolStrokeWidth=2,
+                                                    symbolStrokeColor=TOKENS["ink"], labelColor=TOKENS["ink"])),
+        tooltip=[alt.Tooltip("crop:N", title="Crop"), alt.Tooltip("source:N", title="Curve"),
+                 alt.Tooltip("month:N", title="Month"), alt.Tooltip("ndvi:Q", format=".2f", title="Greenness")]
+    ).properties(width=195, height=90).facet(
+        facet=alt.Facet("crop:N", sort=crops, title=None,
+                        header=alt.Header(labelFontWeight="bold", labelFontSize=13, labelColor=TOKENS["ink"])),
+        columns=4, spacing=14)
+    st.altair_chart(ch, alt="Monthly greenness of fields here per crop against surveyed fields of that crop")
+    note(f"Monthly greenness (NDVI), {mnames[0]} to {mnames[-1]}. Solid: fields here mapped as the crop; dashed: "
+         "surveyed fields of that crop (2022-23). Similar shapes mean the crop names are plausible; a shift of a "
+         "few weeks between years is normal.")
 
 
 def inspector(f: pd.Series, S: dict, mnames: list[str], colors: dict):
@@ -246,7 +150,6 @@ def inspector(f: pd.Series, S: dict, mnames: list[str], colors: dict):
     color = {"ok": "green", "unfamiliar": "orange", "not_cropped": "gray", "no_data": "gray"}.get(f.status, "gray")
     with st.container(horizontal=True, vertical_alignment="center"):
         st.badge(f["class"], icon=":material/grass:", color=color)
-        st.markdown(f":small[:gray[{f.acres:.2f} acres ({f.kanal:.1f} kanal)]]", width="content")
     if f.status == "ok" and pd.notna(f.get("confidence")):
         alts = [c for c in str(f["set"]).split("|") if c and c != f.crop]
         st.markdown(f"**{f.confidence:.0%} sure.** " + (f"Could also be {', '.join(alts)}." if alts

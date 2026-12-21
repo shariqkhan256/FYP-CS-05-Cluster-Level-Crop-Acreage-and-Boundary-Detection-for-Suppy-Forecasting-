@@ -109,6 +109,20 @@ def answer(headline: str, facts: list[tuple[str, str]] | None = None):
         st.markdown(":small[:gray[" + "\u2003\u2003".join(f":material/{icon}: {text}" for icon, text in facts) + "]]")
 
 
+def empty_state(title: str, body: str, *, icon: str = "hourglass_empty", page: str | None = None,
+                label: str | None = None, border: bool = True):
+    """What is missing, why, and the next step, placed where the missing content would be (NN/g; Carbon
+    empty-state pattern). `page` is an app_pages path for the next step's link."""
+    with st.container(border=border):
+        if border:
+            st.subheader(title, anchor=False, icon=f":material/{icon}:")
+        else:  # inside a card that already has a heading: one level quieter
+            st.markdown(f":material/{icon}: **{title}**")
+        st.markdown(body)
+        if page:
+            st.page_link(page, label=label or "Open", icon=":material/arrow_forward:")
+
+
 def fmt_date(d) -> str:
     """'13 Dec 2026' (plain dates for managers; no ISO strings in the UI)."""
     t = pd.Timestamp(d)
@@ -166,7 +180,7 @@ def season_image(rd: str, mtime: float) -> str | None:
     return ("data:image/png;base64," + base64.b64encode(p.read_bytes()).decode()) if p.exists() else None
 
 
-@st.cache_data(show_spinner="Building monthly satellite composites (first load only)…", max_entries=4)
+@st.cache_data(show_spinner=False, max_entries=4)
 def season_products(rd: str, mtime: float) -> dict:
     """Monthly true-colour and NDVI composites of the cloud-masked Sentinel-2 cube, the annual peak
     NDVI and per-month cropland statistics. `mtime` invalidates the cache when the run is redone."""
@@ -247,13 +261,16 @@ def _quoted(s: str) -> str:
 def field_map(rd: Path, *, fields: pd.DataFrame | None, fill: dict | None = None,
               background: str | None = None, tooltip: dict | None = None, outline=(255, 255, 255, 210),
               highlight: int | None = None, extra_layers: list | None = None, height: int = 560,
-              key: str | None = None, alt: str = "Field map", selectable: bool = False, zoom: float = 13.4):
+              key: str | None = None, alt: str = "Field map", selectable: bool = False, zoom: float = 13.4,
+              center: tuple[float, float] | None = None):
     """Satellite/raster background + field polygons.
 
     fill: field_id -> [r, g, b, a]; tooltip: {"Label": column} shown on hover (values from `fields`).
     Returns the pydeck selection state when `selectable`.
     """
     corners, lon, lat = grid_corners(str(rd / "s2_meta.json"))
+    if center is not None:
+        lat, lon = center
     layers = []
     if background:
         layers.append(pdk.Layer("BitmapLayer", id="raster", image=_quoted(background), bounds=corners))
@@ -458,57 +475,112 @@ def crop_calendar(fields: pd.DataFrame, series: pd.DataFrame, desc: pd.DataFrame
     return pd.DataFrame(rows)
 
 
-def group_scale(desc: pd.DataFrame) -> alt.Scale:
-    return alt.Scale(domain=desc["label"].tolist(), range=desc["color"].tolist())
+# ----------------------------------------------------------------------------- season timeline
+TIMELINE_LABEL_W = 132   # y-axis width shared by the two timeline charts, so their time axes line up
 
 
-def profile_chart(fields: pd.DataFrame, series: pd.DataFrame, desc: pd.DataFrame, index: str = "NDVI",
-                  col: str = "cluster", height: int = 300, highlight_month: int | None = None) -> alt.LayerChart:
-    s = series[series["index"] == index].merge(fields[["field_id", col]], on="field_id")
-    s = s[s[col] >= 0]
-    prof = s.groupby([col, "date"])["value"].agg(["mean", "std"]).reset_index()
-    prof = prof.merge(desc[["group", "label", "pattern"]], left_on=col, right_on="group")
-    prof["lo"], prof["hi"] = prof["mean"] - prof["std"], prof["mean"] + prof["std"]
-    color = alt.Color("label:N", scale=group_scale(desc), title=None, legend=alt.Legend(orient="top"))
-    x = alt.X("date:T", title=None, axis=alt.Axis(format="%b", tickCount="month", grid=False))
-    color = alt.Color("label:N", scale=group_scale(desc), title=None,
-                      legend=alt.Legend(orient="top", symbolType="stroke", symbolStrokeWidth=3, symbolOpacity=1))
-    band = alt.Chart(prof).mark_area(opacity=0.14).encode(x=x, y="lo:Q", y2="hi:Q", color=color)
-    hover = alt.selection_point(fields=["date"], nearest=True, on="pointerover", empty=False, clear="pointerout")
-    line = alt.Chart(prof).mark_line(strokeWidth=2.2).encode(
-        x=x, y=alt.Y("mean:Q", title=f"{index} (field mean)", axis=alt.Axis(gridOpacity=0.4)), color=color)
-    pts = line.mark_point(filled=True, size=60).encode(
-        opacity=alt.condition(hover, alt.value(1), alt.value(0)),
-        tooltip=[alt.Tooltip("label:N", title="Group"), alt.Tooltip("pattern:N", title="Pattern"),
-                 alt.Tooltip("date:T", format="%d %b %Y", title="Date"),
-                 alt.Tooltip("mean:Q", format=".2f", title=f"Mean {index}")]).add_params(hover)
-    rule = alt.Chart(prof).mark_rule(color="#888", strokeDash=[3, 3]).encode(x="date:T").transform_filter(hover)
-    layers = [line, band, rule, pts]  # line first: the merged legend takes its symbol from the line
-    if highlight_month:
-        year = prof["date"].min().year
-        span = pd.DataFrame({"a": [pd.Timestamp(year, highlight_month, 1)],
-                             "b": [pd.Timestamp(year, highlight_month, 1) + pd.offsets.MonthEnd(1)]})
-        layers.insert(0, alt.Chart(span).mark_rect(opacity=0.12, color="#15803D").encode(x="a:T", x2="b:T"))
-    return alt.layer(*layers).properties(height=height)
+def timeline_domain(year: int, cal: pd.DataFrame | None) -> list[pd.Timestamp]:
+    a, b = pd.Timestamp(year, 1, 1), pd.Timestamp(year, 12, 31)
+    if cal is not None and len(cal):
+        a, b = min(a, pd.Timestamp(cal["start"].min())), max(b, pd.Timestamp(cal["end"].max()))
+    return [a, b]
 
 
-def calendar_chart(cal: pd.DataFrame, desc: pd.DataFrame, height: int | None = None) -> alt.LayerChart:
-    if cal.empty:
-        return alt.Chart(pd.DataFrame()).mark_text()
-    color = alt.Color("label:N", scale=group_scale(desc), legend=None)
-    y = alt.Y("label:N", title=None, sort=desc["label"].tolist(), axis=alt.Axis(labelFontWeight="bold"))
-    year = int(pd.Timestamp(cal["peak"].min()).year)
-    x = alt.X("start:T", title=None, axis=alt.Axis(format="%b", tickCount="month", gridOpacity=0.4),
-              scale=alt.Scale(domain=[f"{year}-01-01", f"{year}-12-31"]))
-    tip = [alt.Tooltip("label:N", title="Group"), alt.Tooltip("season:N", title="Season"),
-           alt.Tooltip("start:T", format="%d %b", title="Green-up"),
-           alt.Tooltip("peak:T", format="%d %b", title="Peak"), alt.Tooltip("end:T", format="%d %b", title="Harvest / senescence"),
-           alt.Tooltip("peak_ndvi:Q", format=".2f", title="Peak NDVI")]
-    bars = alt.Chart(cal).mark_bar(height=20, cornerRadius=4).encode(
-        x=x, x2="end:T", y=y, color=color, opacity=alt.Opacity("peak_ndvi:Q", scale=alt.Scale(domain=[0.3, 0.8], range=[0.45, 1]), legend=None),
-        tooltip=tip)
-    peak = alt.Chart(cal).mark_point(shape="diamond", filled=True, size=90, color="white",
-                                     stroke="#333", strokeWidth=1).encode(x="peak:T", y=y, tooltip=tip)
-    txt = alt.Chart(cal).mark_text(align="left", dx=6, dy=-14, fontSize=11, color="#555").encode(
-        x="start:T", y=y, text="season:N")
-    return alt.layer(bars, peak, txt).properties(height=height or 70 + 56 * cal["label"].nunique())
+def _rule(latest: pd.Timestamp, label: bool):
+    d = pd.DataFrame({"d": [latest], "t": [f"Newest image {latest.day} {latest:%b}"]})
+    r = alt.Chart(d).mark_rule(color=TOKENS["ink"], strokeDash=[4, 3], strokeWidth=1.5).encode(
+        x="d:T", tooltip=[alt.Tooltip("d:T", format="%d %b %Y", title="Newest satellite image")])
+    if not label:
+        return r
+    # above the plot (y = 0 is the 100 % line; no month reaches it), so it never crosses the curve on a phone
+    return r + r.mark_text(align="right", dx=-6, dy=-4, baseline="bottom", fontSize=12, color=TOKENS["ink"]).encode(
+        y=alt.value(0), text="t:N")
+
+
+def green_timeline(months: pd.DataFrame, domain: list, latest: pd.Timestamp) -> alt.LayerChart:
+    """Share of cropland that is green, month by month (an area under a line: change over time). Only each
+    season's peak and the newest month carry a number, so labels never collide on a phone."""
+    x = alt.X("m:T", title=None, scale=alt.Scale(domain=domain), axis=None)
+    y = alt.Y("green:Q", title="Green cropland", scale=alt.Scale(domain=[0, 1]),
+              axis=alt.Axis(format="%", tickCount=2, labelColor=TOKENS["muted"], titleColor=TOKENS["muted"],
+                            gridColor=TOKENS["grid"], domain=False, ticks=False, minExtent=TIMELINE_LABEL_W,
+                            maxExtent=TIMELINE_LABEL_W, titleAngle=0, titleAlign="left", titleX=-TIMELINE_LABEL_W,
+                            titleY=-10, titleFontWeight="normal"))
+    tip = [alt.Tooltip("label:N", title="Month"), alt.Tooltip("green:Q", format=".0%", title="Green cropland"),
+           alt.Tooltip("n:Q", title="Cloud-free images")]
+    d = months.copy()
+    if len(d):
+        season = d.m.dt.month.map(lambda m: "kharif" if m in KHARIF else "rabi")
+        peak = d.groupby(season)["green"].transform("max") == d["green"]
+        d["show"] = np.where(peak | (d.m == d.m.max()), d["green"], np.nan)
+    base = alt.Chart(d).encode(x=x, y=y)
+    area = base.mark_area(color=GREENS[2], opacity=0.6, interpolate="monotone")
+    line = base.mark_line(color=GREENS[6], strokeWidth=2, interpolate="monotone")
+    pts = base.mark_point(filled=True, size=40, color=GREENS[6], stroke="white", strokeWidth=1).encode(tooltip=tip)
+    lab = base.transform_filter("isValid(datum.show)").mark_text(dy=-10, fontSize=11, color=TOKENS["ink"]).encode(
+        text=alt.Text("show:Q", format=".0%"))
+    # fit-x: Streamlit's default "fit" squeezes the axis title and labels into the 110 px and flattens the plot
+    return alt.layer(area, line, pts, lab, _rule(latest, True)).properties(
+        height=110, autosize=alt.AutoSizeParams(type="fit-x", contains="padding"))
+
+
+def crop_timeline(cal: pd.DataFrame, colors: dict, domain: list, latest: pd.Timestamp,
+                  label_col: str = "crop") -> alt.LayerChart:
+    """Green window of each crop (or group): bar from green-up to end, dot at the greenest point, the
+    crop-type seasons shaded behind."""
+    by = ["start", "acres"] if "acres" in cal else ["start"]
+    order = cal.sort_values(by, ascending=[True] + [False] * (len(by) - 1)).drop_duplicates(label_col)[label_col].tolist()
+    y = alt.Y(f"{label_col}:N", sort=order, title=None,
+              axis=alt.Axis(labelOverlap=False, labelColor=TOKENS["ink"], labelFontSize=13, ticks=False, domain=False,
+                            labelPadding=8, labelLimit=TIMELINE_LABEL_W - 10, minExtent=TIMELINE_LABEL_W,
+                            maxExtent=TIMELINE_LABEL_W))
+    x = alt.X("start:T", title=None, scale=alt.Scale(domain=domain),
+              axis=alt.Axis(format="%b", tickCount="month", labelColor=TOKENS["muted"], gridColor=TOKENS["grid"],
+                            domain=False, labelExpr="timeFormat(datum.value, '%b') == 'Jan' ? "
+                                                    "timeFormat(datum.value, '%b %Y') : timeFormat(datum.value, '%b')"))
+    tip = [alt.Tooltip(f"{label_col}:N", title="Crop"), alt.Tooltip("season:N", title="Season"),
+           alt.Tooltip("start:T", format="%b %Y", title="Green from"),
+           alt.Tooltip("end:T", format="%b %Y", title="Green until"),
+           alt.Tooltip("peak:T", format="%b %Y", title="Greenest")]
+    if "acres" in cal:
+        tip.append(alt.Tooltip("acres:Q", format=",.0f", title="Acres"))
+    layers = []
+    if "s_start" in cal:
+        seasons = cal.groupby("season").agg(a=("s_start", "min"), b=("s_end", "max")).reset_index()
+        layers += [alt.Chart(seasons).mark_rect(color=TOKENS["surface-alt"], opacity=0.8).encode(
+                       x=alt.X("a:T", scale=alt.Scale(domain=domain)), x2="b:T"),
+                   alt.Chart(seasons).mark_text(align="left", baseline="bottom", dx=6, dy=-2, fontSize=12,
+                                                color=TOKENS["muted"]).encode(x="a:T", y=alt.value(0), text="season:N")]
+    bars = alt.Chart(cal).mark_bar(height=14, cornerRadius=4).encode(
+        x=x, x2="end:T", y=y, tooltip=tip,
+        color=alt.Color(f"{label_col}:N", scale=alt.Scale(domain=order, range=[colors.get(c, UNASSIGNED) for c in order]),
+                        legend=None))
+    peak = alt.Chart(cal).mark_point(filled=True, size=60, color="white", stroke=TOKENS["ink"], strokeWidth=1.5
+                                     ).encode(x="peak:T", y=y, tooltip=tip)
+    return alt.layer(*layers, bars, peak, _rule(latest, False)).properties(
+        height=30 * len(order) + 10, padding={"top": 16})
+
+
+def month_table(sp: dict, year: int) -> pd.DataFrame:
+    """season_products months as rows for green_timeline (months with cloud-free images only)."""
+    rows = []
+    for x in sp["months"]:
+        if not x["n_dates"] or x.get("green_share") is None:
+            continue
+        a = pd.Timestamp(year, x["month"], 1)
+        rows.append(dict(a=a + pd.Timedelta(days=3), b=a + pd.offsets.MonthEnd(0) - pd.Timedelta(days=3),
+                         m=a + pd.Timedelta(days=14), green=x["green_share"], n=x["n_dates"],
+                         label=f"{MONTHS[x['month'] - 1]} {year}"))
+    return pd.DataFrame(rows)
+
+
+def season_products_loading(rd: Path, height: int = 130) -> dict:
+    """season_products with a loading state in place: a skeleton and one line saying why it takes a while
+    (first visit only), both cleared when the composites are ready (Carbon loading pattern)."""
+    msg = st.empty()
+    msg.markdown(":small[:gray[:material/hourglass_top: Building this year's monthly satellite images (first visit "
+                 "only, about a minute)…]]")
+    with st.skeleton(height=height):
+        sp = season_products(str(rd), (rd / "s2_cube.npz").stat().st_mtime)
+    msg.empty()
+    return sp

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import folium
 import pandas as pd
+import requests
 import streamlit as st
 import yaml
 from folium.plugins import Draw
@@ -19,7 +20,8 @@ from cropacre.crop.croptype import SEASONS, season_name, season_window
 from viz import PRIMITIVE, answer, fmt_date, note
 
 MAX_KM = 6            # longest side allowed: larger areas can run out of memory in the crop-type step
-MIN_KM = 0.5
+MIN_KM = 0.5          # shortest side: about 50 Sentinel-2 pixels; smaller boxes hold too few fields to group and sample
+ESRI = "https://server.arcgisonline.com/ArcGIS/rest/services/"
 DEMO_CENTRE = (32.659, 71.511)               # the Mianwali demo area
 PAKISTAN = dict(lat=(23.5, 37.2), lon=(60.8, 77.9))
 ACRES_PER_KM2 = 247.105
@@ -27,6 +29,27 @@ NOT_LISTED = "Not in the list"
 
 
 # ----------------------------------------------------------------------------- helpers
+@st.cache_data(ttl="1d", show_spinner="Looking up the place…")
+def search_places(query: str) -> list[dict] | None:
+    """Places in Pakistan matching `query`, from OpenStreetMap's Nominatim; None if the search failed.
+    Only the typed place name is sent. Results are cached, as Nominatim's usage policy asks."""
+    try:
+        r = requests.get("https://nominatim.openstreetmap.org/search", timeout=15,
+                         params={"q": query, "format": "json", "countrycodes": "pk", "limit": 8, "accept-language": "en"},
+                         headers={"User-Agent": "CropAcre-dashboard/1.0"})
+        r.raise_for_status()
+    except requests.RequestException:
+        return None
+    out = []
+    for hit in r.json():
+        parts = [x.strip() for x in hit["display_name"].split(",")]
+        parts = [x for x in parts if x != "Pakistan" and not x.isdigit() and not x.endswith(" Division")]
+        label = ", ".join(parts)
+        if label not in {o["label"] for o in out}:
+            out.append(dict(label=label, lat=float(hit["lat"]), lon=float(hit["lon"])))
+    return out
+
+
 def plain(text: str) -> str:
     """Log text shown inside markdown: no link brackets, LaTeX or code marks."""
     return text.replace("[", "(").replace("]", ")").replace("$", "\\$").replace("`", "'")
@@ -61,9 +84,16 @@ def box_size_km(b: list[float]) -> tuple[float, float]:
 
 
 def base_map(centre, zoom: int) -> folium.Map:
+    """Satellite photo with place names and roads on top, and a street map to switch to."""
     m = folium.Map(location=centre, zoom_start=zoom, tiles=None, control_scale=True)
-    folium.TileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
-                     attr="Imagery © Esri and its data providers", name="Satellite").add_to(m)
+    folium.TileLayer(ESRI + "World_Imagery/MapServer/tile/{z}/{y}/{x}", name="Satellite",
+                     attr="Imagery © Esri and its data providers").add_to(m)
+    folium.TileLayer("OpenStreetMap", name="Street map", show=False).add_to(m)
+    folium.TileLayer(ESRI + "Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}", name="Roads",
+                     attr="Esri", overlay=True).add_to(m)
+    folium.TileLayer(ESRI + "Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}", name="Place names",
+                     attr="Esri", overlay=True).add_to(m)
+    folium.LayerControl(position="topright", collapsed=True).add_to(m)
     return m
 
 
@@ -209,6 +239,7 @@ def result_card(rd, job) -> None:
 
 
 # ----------------------------------------------------------------------------- page
+st.page_link("app_pages/areas.py", label="All areas", icon=":material/arrow_back:")
 answer("Map a new area", [("travel_explore", "Pick a place and a year; CropAcre runs every step on its own"),
                           ("hourglass_top", "One area at a time; it joins the area picker when it is ready")])
 
@@ -221,15 +252,37 @@ elif (last := jobs.latest()) is not None:
 bbox, problems = None, []
 with st.container(border=True):
     st.subheader("Where", anchor=False)
+    place = None
+    f1, f2 = st.columns([2, 3], vertical_alignment="bottom")
+    query = f1.text_input("Find a place", key="na_find", placeholder="Village, town or city, e.g. Kalabagh",
+                          help="Searches OpenStreetMap for places in Pakistan. Pick the right one from the list.")
+    if query.strip():
+        hits = search_places(query.strip())
+        if hits is None:
+            f2.warning("The place search is not responding. Try again, or enter a point below.",
+                       icon=":material/wifi_off:")
+        elif not hits:
+            f2.warning(f"No place called “{plain(query.strip())}” found in Pakistan. Check the spelling, or try "
+                       "the nearest town.", icon=":material/search_off:")
+        else:
+            pick = f2.selectbox(f"{len(hits)} match{'es' if len(hits) > 1 else ''}", range(len(hits)), key="na_match",
+                                format_func=lambda i: hits[i]["label"])
+            place = (hits[pick]["lat"], hits[pick]["lon"])
     how = st.segmented_control("Choose the area by", ["Point and size", "Draw on a map"], default="Point and size",
                                key="na_how") or "Point and size"
     if how == "Point and size":
+        if place and place != st.session_state.get("na_place_seen"):
+            st.session_state.na_place_seen = place          # a newly chosen place becomes the centre point
+            st.session_state.na_point_clicked = f"{place[0]:.5f}, {place[1]:.5f}"
+        if (clicked := st.session_state.pop("na_point_clicked", None)) is not None:
+            st.session_state.na_point = clicked   # set before the text box is drawn
         c1, c2 = st.columns([3, 2], vertical_alignment="bottom")
         text = c1.text_input("Centre point", key="na_point", placeholder="32.659, 71.511 or a Google Maps link",
-                             help="Latitude, then longitude, in decimal degrees. In Google Maps, right-click a spot "
-                                  "and click the numbers at the top of the menu to copy them.")
-        km = c2.select_slider("Box size", options=[1, 2, 3, 4, 5, 6], value=5, key="na_km",
-                              format_func=lambda v: f"{v} × {v} km")
+                             help="Click the map below, or type latitude then longitude in decimal degrees. In Google "
+                                  "Maps, right-click a spot and click the numbers at the top of the menu to copy them.")
+        km = c2.select_slider("Box size", options=[0.5, 1, 2, 3, 4, 5, 6], value=5, key="na_km",
+                              format_func=lambda v: f"{v:g} × {v:g} km",
+                              help="Each side of the square. 1 km² is about 247 acres.")
         point, problem = parse_point(text)
         if problem:
             problems.append(problem)
@@ -238,11 +291,16 @@ with st.container(border=True):
         m = base_map(point or DEMO_CENTRE, 13 if point else 11)
         if bbox:
             draw_box(m, bbox)
-        st_folium(m, key="na_preview", height=420, use_container_width=True, returned_objects=[])
-        note("The white box is the area that will be processed." if bbox else
-             "Enter a centre point to see the box. The map opens on the Mianwali demo area.")
+        out = st_folium(m, key="na_preview", height=440, use_container_width=True, returned_objects=["last_clicked"])
+        click = (out or {}).get("last_clicked")
+        if click and click != st.session_state.get("na_click_seen"):
+            st.session_state.na_click_seen = click
+            st.session_state.na_point_clicked = f"{click['lat']:.5f}, {click['lng']:.5f}"
+            st.rerun()
+        note("Click the map to move the box there. " + ("The white box is the area that will be processed." if bbox
+                                                          else "The map opens on the Mianwali demo area."))
     else:
-        m = base_map(DEMO_CENTRE, 12)
+        m = base_map(place or DEMO_CENTRE, 14 if place else 12)
         Draw(draw_options={"polyline": False, "polygon": False, "circle": False, "marker": False,
                            "circlemarker": False,
                            "rectangle": {"shapeOptions": {"color": "#FFFFFF", "weight": 3, "fill": False}}},
@@ -262,7 +320,8 @@ with st.container(border=True):
             problems.append(f"The box is {w:.1f} × {h:.1f} km. Keep each side at most {MAX_KM} km: bigger areas "
                             "can run out of memory in the crop-type step.")
         elif min(w, h) < MIN_KM:
-            problems.append(f"The box is {w:.1f} × {h:.1f} km. Make each side at least {MIN_KM} km.")
+            problems.append(f"The box is {w:.1f} × {h:.1f} km. Make each side at least {MIN_KM} km: a smaller "
+                            "box holds too few fields to sort into growth groups and to place the field-check sample.")
         lat, lon = (bbox[1] + bbox[3]) / 2, (bbox[0] + bbox[2]) / 2
         outside = not (PAKISTAN["lat"][0] <= lat <= PAKISTAN["lat"][1] and PAKISTAN["lon"][0] <= lon <= PAKISTAN["lon"][1])
 

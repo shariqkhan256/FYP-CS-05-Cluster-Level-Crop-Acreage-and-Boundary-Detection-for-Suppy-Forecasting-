@@ -10,7 +10,7 @@ screens wash out in sunlight, on projectors and on paper. The problems it fixes 
 1. **Answer first.** Every page opens with a sentence computed from the run's real data
    ("Kharif 2026: rice leads with 1,596 of 5,150 acres"), then the map, then detail.
 2. **Plain words.** Acres and kanal, crop names, "1 Jan 2026" dates. Model terms (macro-F1, conformal,
-   strata) live in the "evidence" expanders and on the Method page.
+   strata) live in the "evidence" expanders and on the About page.
 3. **Fewer, better charts.** Each chart has one job and one `note()` line saying what it means.
 4. **Identity is never colour alone.** Every coloured mark is also named: a legend chip, a bar label or a
    tooltip.
@@ -31,7 +31,7 @@ component helpers. `app/.streamlit/config.toml` carries the same semantic values
 | `faint` | `#7A857E` loam-500 | rules and secondary marks, never text | – |
 | `quiet` | `#C5CFC3` sage-300 | unselected bars beside a highlighted one (always value-labelled) | – |
 | `surface` | `#FFFFFF` paper | page | – |
-| `surface-alt` | `#EEF2EC` sage-100 | sidebar, table headers, season bands | – |
+| `surface-alt` | `#EEF2EC` sage-100 | table headers, season bands | – |
 | `border` / `grid` | `#DCE3DA` sage-200 | card borders, gridlines | – |
 | `primary` | `#1F6B3A` canal-700 | actions, selected month, "this project" | 6.52:1 (white text on it: 6.52:1) |
 | `accent` | `#8A5A00` gold-700 | waiting and simulated states (`orangeColor`) | 5.93:1 |
@@ -98,8 +98,14 @@ and buttons 8 px. Maps are 500 px tall in the hero card, so the answer, the map 
 | `field_map(...)` | Satellite image, field polygons, token tooltip, selection halo |
 | `season_image(rd)` | Season image from `rgb.png`; maps no longer wait for the monthly composites |
 | `fmt_date`, `fmt_acres` | "13 Dec 2026", "1,596 acres" |
+| `empty_state(title, body, page=…)` | What is missing, why, and the next step, inside the card whose content is missing |
+| `season_products_loading(rd)` | The monthly composites with one loading state: a skeleton and one line of text |
+| `green_timeline` / `crop_timeline` | The season timeline: green cropland per month (area and line, numbers on each season's peak and the newest month only) above each crop's green window, sharing one time axis and the newest-image line. A short chart sets `autosize` to `fit-x`: Streamlit's default `fit` squeezes axis titles and labels into the chart's height |
 
 ## Page pattern
+
+Every page sits under the header bar (CropAcre · area · season · newest image · Export), which is
+the context for the page; see [PRODUCT_RESEARCH_2026.md](PRODUCT_RESEARCH_2026.md) for the navigation and states.
 
 ```
 answer sentence                                  (h1, from data)
