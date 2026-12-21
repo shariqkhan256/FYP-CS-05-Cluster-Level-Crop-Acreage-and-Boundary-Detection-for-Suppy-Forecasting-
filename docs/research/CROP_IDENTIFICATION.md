@@ -98,6 +98,8 @@ come from their repository's `test_report.txt` files. On these exact test fields
 **matches or beats all eight published models in both seasons**, while training on a CPU in
 minutes. The broadband-only row shows that, in Kharif, this rests on the chlorophyll features (§5).
 
+**Update, December 2026.** The production model now averages this LightGBM 50/50 with a small temporal CNN (TempCNN). That raised macro-F1 in all four held-out tests, to 0.757 on the Kharif test split and +4.4 accuracy points in Mianwali Kharif. Evidence and the methods that were tested and *not* adopted are in [LITERATURE_REVIEW_2026.md](LITERATURE_REVIEW_2026.md) §8.
+
 ## 5. Does chlorophyll (red-edge) help crop identification?
 
 **Physics.** Leaf chlorophyll absorbs red light. The *red edge* (S2 bands B5 705 nm, B6

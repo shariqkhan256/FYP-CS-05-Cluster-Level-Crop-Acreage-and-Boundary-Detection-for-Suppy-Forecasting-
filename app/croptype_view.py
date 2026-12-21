@@ -384,8 +384,8 @@ def evidence(S: dict, colors: dict):
             lab = alt.Chart(d).mark_text(align="left", dx=10, fontSize=12, color=TOKENS["ink"]).encode(
                 x="macro_f1:Q", y=alt.Y("model:N", sort=srt), text=alt.Text("macro_f1:Q", format=".3f"))
             st.altair_chart((rule + ch + lab).properties(height=28 * len(d) + 30), alt="Benchmark against published models")
-            note("Same held-out districts as the paper. Its models are deep networks trained on a GPU; this one is "
-                 "gradient-boosted trees trained on a laptop CPU.")
+            note("Same held-out districts as the paper. Its models are deep networks trained on a GPU; this project's "
+                 "are gradient-boosted trees, alone and averaged with a small temporal CNN, trained on a laptop CPU.")
     c1, c2 = st.columns(2, gap="medium")
     with c1:
         abl = M.get("ablation")

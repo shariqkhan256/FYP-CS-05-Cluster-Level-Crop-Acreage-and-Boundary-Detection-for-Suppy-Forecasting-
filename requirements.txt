@@ -13,6 +13,9 @@ pystac-client>=0.9
 pyarrow>=26.0
 requests>=2.34
 PyYAML>=6.0
+# Crop-type TempCNN (optional; without it the crop-type model is LightGBM alone).
+# CPU build: pip install torch --index-url https://download.pytorch.org/whl/cpu
+torch>=2.6
 # Dashboard
 streamlit>=1.67
 pydeck>=0.9

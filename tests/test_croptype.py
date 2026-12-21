@@ -53,3 +53,21 @@ def test_region_robust_threshold_is_more_conservative():
     assert robust >= marginal
     cov = ct.coverage_report(P, y, groups, robust)
     assert cov["coverage"] >= 0.9
+
+
+def test_tempcnn_ensemble_learns_and_pickles():
+    import pickle
+
+    import pytest
+
+    pytest.importorskip("torch")
+    rng = np.random.default_rng(0)
+    n, T, C = 400, 7, 28
+    y = np.where(rng.random(n) < 0.5, "Wheat", "Mustard")
+    X = rng.uniform(500, 3000, (n, T, C)).astype(np.float32)
+    X[y == "Mustard", 3:5, 0] += 2500                     # a mid-season signal in one channel
+    cnn = ct.TempCNNEnsemble(["Mustard", "Wheat"], seeds=(0,), epochs=8, batch=64).fit(X, y, log=lambda *_: None)
+    cnn = pickle.loads(pickle.dumps(cnn))                 # weights are numpy: cacheable with joblib
+    P = cnn.predict_proba(X)
+    assert P.shape == (n, 2) and np.allclose(P.sum(1), 1, atol=1e-5)
+    assert (np.array(["Mustard", "Wheat"])[P.argmax(1)] == y).mean() > 0.9

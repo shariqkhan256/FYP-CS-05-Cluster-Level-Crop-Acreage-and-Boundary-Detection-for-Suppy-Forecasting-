@@ -8,7 +8,7 @@ FYP CS-05, Namal University, with industry partner **VGreen**. This is a working
 
 All of this is shown on a dashboard built for VGreen's procurement and planning teams.
 
-The literature study and the evidence behind every design choice are in **[docs/research/RESEARCH_ANALYSIS.md](docs/research/RESEARCH_ANALYSIS.md)**, and the crop-identification study is in **[docs/research/CROP_IDENTIFICATION.md](docs/research/CROP_IDENTIFICATION.md)**. Measured results on real data are in **[docs/research/DEMO_RESULTS.md](docs/research/DEMO_RESULTS.md)**.
+The literature study and the evidence behind every design choice are in **[docs/research/RESEARCH_ANALYSIS.md](docs/research/RESEARCH_ANALYSIS.md)**, and the crop-identification study is in **[docs/research/CROP_IDENTIFICATION.md](docs/research/CROP_IDENTIFICATION.md)**. Measured results on real data are in **[docs/research/DEMO_RESULTS.md](docs/research/DEMO_RESULTS.md)**. A 2022–2026 literature review, with a ranked list of what to adopt next and the experiments behind the current crop-type ensemble, is in **[docs/research/LITERATURE_REVIEW_2026.md](docs/research/LITERATURE_REVIEW_2026.md)**.
 
 ## Architecture
 
@@ -47,7 +47,8 @@ python -m cropacre.pipeline --config configs/demo_mianwali.yaml
 # 2. open the dashboard
 python -m streamlit run app/streamlit_app.py
 
-# crop-type model evaluation: benchmark vs published models + chlorophyll ablation (~40 min CPU)
+# crop-type model evaluation: benchmark vs published models, chlorophyll ablation and the
+# LightGBM + TempCNN ensemble check (~1 h CPU)
 python scripts/croptype_evaluate.py
 
 # 3. after VGreen staff fill reference_crop in runs/<aoi>/reference_sample.csv

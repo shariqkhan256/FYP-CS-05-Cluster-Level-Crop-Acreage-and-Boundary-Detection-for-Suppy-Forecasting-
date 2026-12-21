@@ -5,10 +5,12 @@
    field and scored on exactly the same test fields as the eight models of Ali et al. (2026).
 2. Ablation ("does chlorophyll help?"): the same test, plus leave-<district>-out, repeated for
    three feature sets - broadband bands only, + red-edge bands, + chlorophyll indices.
+3. Ensemble: the production model (LightGBM + TempCNN, chlorophyll features) on both tests,
+   against LightGBM alone (needs PyTorch).
 
     python scripts/croptype_evaluate.py [--district Mianwali] [--cache data_cache]
 
-Writes <cache>/models/benchmark_<season>.csv and ablation_<season>.csv; the pipeline's
+Writes <cache>/models/benchmark_<season>.csv, ablation_<season>.csv and ensemble_<season>.csv; the pipeline's
 croptype stage attaches both to croptype.json and the dashboard plots them.
 """
 
@@ -17,6 +19,7 @@ import sys
 import urllib.request
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -52,11 +55,28 @@ def run(cache: Path, season: str, district: str) -> tuple[pd.DataFrame, pd.DataF
     classes = sorted(set(y))
     test = meta.ID.isin(set(test_ids(cache, season).ID)).values
     local = (meta.District == district).values
-    bench, abl = [], []
+    bench, abl, ens = [], [], []
     for fs in ct.FEATURE_SETS:
         F = ct.engineer(X, fs)
         m = ct.make_lgbm(0).fit(F[~test], y[~test], sample_weight=ct._class_weights(y[~test]))
         r = ct.metrics(y[test], m.predict(F[test]), classes)
+        if fs == "chlorophyll" and ct._torch() is not None:
+            for name, te in (("held-out districts", test), (district, local)):
+                if te.sum() < 30:
+                    continue
+                lg = m if te is test else ct.make_lgbm(0).fit(F[~te], y[~te], sample_weight=ct._class_weights(y[~te]))
+                cnn = ct.TempCNNEnsemble(classes).fit(X[~te], y[~te])
+                for model, P in (("LightGBM", ct.combined_proba(lg, None, F[te], X[te], classes)),
+                                 ("LightGBM + TempCNN", ct.combined_proba(lg, cnn, F[te], X[te], classes))):
+                    pred = np.array(classes)[P.argmax(1)]
+                    re = ct.metrics(y[te], pred, classes)
+                    ens.append(dict(season=season, test=name, model=model, overall_accuracy=re["overall_accuracy"],
+                                    macro_f1=re["macro_f1"], share_error=share_error(y[te], pred, classes)))
+                    print(f"{season} ensemble check, {name}: {ens[-1]}", flush=True)
+                    if te is test and model == "LightGBM + TempCNN":
+                        bench.append(dict(season=season, model="LightGBM + TempCNN ensemble (this project)",
+                                          overall_accuracy=re["overall_accuracy"], macro_f1=re["macro_f1"],
+                                          source="this project"))
         row = dict(season=season, feature_set=fs, n_features=F.shape[1], cv_oa=r["overall_accuracy"],
                    cv_macro_f1=r["macro_f1"])
         if local.sum() >= 30:
@@ -72,7 +92,14 @@ def run(cache: Path, season: str, district: str) -> tuple[pd.DataFrame, pd.DataF
                               macro_f1=r["macro_f1"], source="this project"))
     for k, (oa, f1) in PAPER[season].items():
         bench.append(dict(season=season, model=k, overall_accuracy=oa, macro_f1=f1, source="Ali et al. 2026"))
-    return pd.DataFrame(bench).sort_values("macro_f1", ascending=False), pd.DataFrame(abl)
+    return pd.DataFrame(bench).sort_values("macro_f1", ascending=False), pd.DataFrame(abl), pd.DataFrame(ens)
+
+
+def share_error(y_true, y_pred, classes) -> float:
+    """Total-variation distance between true and mapped crop shares (what acreage depends on)."""
+    t = pd.Series(y_true).value_counts(normalize=True)
+    p = pd.Series(y_pred).value_counts(normalize=True)
+    return float(sum(abs(t.get(c, 0) - p.get(c, 0)) for c in classes) / 2)
 
 
 if __name__ == "__main__":
@@ -83,9 +110,12 @@ if __name__ == "__main__":
     a = ap.parse_args()
     with keep_awake():
         for s in a.seasons:
-            bench, abl = run(Path(a.cache), s, a.district)
+            bench, abl, ens = run(Path(a.cache), s, a.district)
             out = Path(a.cache) / "models"
             out.mkdir(parents=True, exist_ok=True)
             bench.to_csv(out / f"benchmark_{s}.csv", index=False)
             abl.to_csv(out / f"ablation_{s}.csv", index=False)
-            print(bench.round(4).to_string(index=False), "\n", abl.round(4).to_string(index=False), flush=True)
+            if len(ens):
+                ens.to_csv(out / f"ensemble_{s}.csv", index=False)
+            print(bench.round(4).to_string(index=False), "\n", abl.round(4).to_string(index=False), "\n",
+                  ens.round(4).to_string(index=False), flush=True)

@@ -14,8 +14,12 @@ Method (choices and evidence: docs/research/CROP_IDENTIFICATION.md)
 1. Features: the 28 survey channels per month, plus chlorophyll / red-edge indices
    computed from the band means (CIre, NDRE, MTCI, GCVI) and NDVI/CIre seasonal
    summaries.
-2. Classifier: LightGBM, one model per season; classes under 1 % of a season are
-   dropped as off-season rarities (as in the paper).
+2. Classifier: LightGBM on the engineered features, averaged 50/50 with a small temporal
+   CNN (TempCNN, Pelletier et al. 2019) on the raw monthly tensor - two different kinds of
+   model whose errors differ. One model per season; classes under 1 % of a season are
+   dropped as off-season rarities (as in the paper). The ensemble raised macro-F1 in all
+   four held-out tests (docs/research/LITERATURE_REVIEW_2026.md section 8.3). Without
+   PyTorch installed the model falls back to LightGBM alone.
 3. Evaluation the honest way: folds grouped by district (no district on both sides),
    plus "leave-Mianwali-out" - trained without Mianwali, tested on Mianwali's own
    surveyed fields - which is the accuracy to expect in our AOI.
@@ -61,6 +65,10 @@ ALPHA = 0.10        # prediction sets target 90 % coverage
 TAU = 0.90          # region-robust: 90th percentile of per-district thresholds
 NOVELTY_Q = 0.99
 FALLOW_Q = 0.01
+TEMPCNN_WEIGHT = 0.5      # plain average of the two models' probabilities
+TEMPCNN_SEEDS = (0, 1)    # two networks, averaged
+TEMPCNN_EPOCHS = 15
+TEMPCNN_BATCH = 1024
 
 V = len(VARIABLES)
 IDX = {k: i for i, k in enumerate(VARIABLES)}
@@ -205,16 +213,111 @@ def make_lgbm(seed: int = 0, n_estimators: int = 250):
                           random_state=seed, n_jobs=-1, verbose=-1)
 
 
-def grouped_oof(F: pd.DataFrame, y: np.ndarray, groups: np.ndarray, classes: list[str], folds: int = 5,
-                seed: int = 0, n_estimators: int = 250, log=print) -> np.ndarray:
+# ----------------------------------------------------------------------------- TempCNN
+def _torch():
+    try:
+        import torch
+    except ImportError:
+        return None
+    return torch
+
+
+def _tempcnn_net(torch, c_in: int, n_cls: int, T: int, h: int = 64, drop: float = 0.3):
+    """Pelletier et al. (2019): three 1-D convolutions over the months, then a dense layer."""
+    nn = torch.nn
+
+    def blk(i, o):
+        return [nn.Conv1d(i, o, 3, padding=1), nn.BatchNorm1d(o), nn.ReLU(), nn.Dropout(drop)]
+
+    return nn.Sequential(*blk(c_in, h), *blk(h, h), *blk(h, h), nn.Flatten(), nn.Linear(h * T, 128),
+                         nn.BatchNorm1d(128), nn.ReLU(), nn.Dropout(drop), nn.Linear(128, n_cls))
+
+
+class TempCNNEnsemble:
+    """Small temporal CNNs on the survey-layout tensor [N, months, 28]; picklable without PyTorch
+    (weights are stored as numpy arrays)."""
+
+    def __init__(self, classes: list[str], seeds=TEMPCNN_SEEDS, epochs=TEMPCNN_EPOCHS, batch=TEMPCNN_BATCH):
+        self.classes, self.seeds, self.epochs, self.batch = list(classes), tuple(seeds), epochs, batch
+        self.states: list[dict] = []
+
+    def _prep(self, X: np.ndarray) -> np.ndarray:
+        Z = np.log1p(np.clip(X, -0.99, None))           # tame heavy-tailed reflectances
+        if not hasattr(self, "mu"):
+            self.mu, self.sd = np.nanmean(Z, (0, 1)), np.nanstd(Z, (0, 1)) + 1e-6
+        Z = (Z - self.mu) / self.sd
+        return np.nan_to_num(Z, nan=0.0).astype(np.float32).transpose(0, 2, 1)   # missing -> channel mean
+
+    def fit(self, X: np.ndarray, y: np.ndarray, log=print):
+        torch = _torch()
+        torch.set_flush_denormal(True)
+        Xt = torch.from_numpy(self._prep(X))
+        yt = torch.from_numpy(np.array([self.classes.index(c) for c in y], dtype=np.int64))
+        wt = torch.from_numpy(_class_weights(y).astype(np.float32))
+        self.T = X.shape[1]
+        steps = int(np.ceil(len(y) / self.batch))
+        for seed in self.seeds:
+            torch.manual_seed(seed)
+            net = _tempcnn_net(torch, X.shape[2], len(self.classes), self.T)
+            opt = torch.optim.AdamW(net.parameters(), 2e-3, weight_decay=1e-4)
+            sched = torch.optim.lr_scheduler.OneCycleLR(opt, 4e-3, total_steps=self.epochs * steps)
+            net.train()
+            for _ in range(self.epochs):
+                perm = torch.randperm(len(yt))
+                for i in range(0, len(yt), self.batch):
+                    b = perm[i:i + self.batch]
+                    loss = torch.nn.functional.cross_entropy(net(Xt[b]), yt[b], reduction="none")
+                    loss = (loss * wt[b]).sum() / wt[b].sum()
+                    opt.zero_grad()
+                    loss.backward()
+                    opt.step()
+                    sched.step()
+            self.states.append({k: v.detach().cpu().numpy() for k, v in net.state_dict().items()})
+            log(f"    TempCNN {len(self.states)}/{len(self.seeds)} trained on {len(y)} fields")
+        return self
+
+    def predict_proba(self, X: np.ndarray) -> np.ndarray:
+        torch = _torch()
+        Xt = torch.from_numpy(self._prep(X))
+        out = []
+        for st in self.states:
+            net = _tempcnn_net(torch, X.shape[2], len(self.classes), self.T)
+            net.load_state_dict({k: torch.from_numpy(v) for k, v in st.items()})
+            net.eval()
+            with torch.no_grad():
+                out.append(torch.softmax(net(Xt), 1).numpy())
+        return np.mean(out, 0)
+
+
+def fit_season_models(F: pd.DataFrame, X: np.ndarray, y: np.ndarray, classes: list[str], seed: int = 0,
+                      n_estimators: int = 250, ensemble: bool = True, log=print):
+    """LightGBM on the features, plus (when PyTorch is available) the TempCNN ensemble on the tensor."""
+    m = make_lgbm(seed, n_estimators).fit(F, y, sample_weight=_class_weights(y))
+    cnn = TempCNNEnsemble(classes).fit(X, y, log) if ensemble and _torch() is not None else None
+    return m, cnn
+
+
+def combined_proba(lgbm, cnn, F: pd.DataFrame, X: np.ndarray, classes: list[str]) -> np.ndarray:
+    P = np.zeros((len(F), len(classes)))
+    P[:, [classes.index(c) for c in lgbm.classes_]] = lgbm.predict_proba(F)
+    if cnn is not None:
+        Pc = np.zeros_like(P)
+        Pc[:, [classes.index(c) for c in cnn.classes]] = cnn.predict_proba(X)
+        P = (1 - TEMPCNN_WEIGHT) * P + TEMPCNN_WEIGHT * Pc
+    return P
+
+
+def grouped_oof(F: pd.DataFrame, X: np.ndarray, y: np.ndarray, groups: np.ndarray, classes: list[str],
+                folds: int = 5, seed: int = 0, n_estimators: int = 250, ensemble: bool = True,
+                log=print) -> np.ndarray:
     """Out-of-fold class probabilities with folds grouped by district."""
     from sklearn.model_selection import StratifiedGroupKFold
 
     P = np.zeros((len(y), len(classes)))
     cv = StratifiedGroupKFold(n_splits=folds, shuffle=True, random_state=seed)
     for k, (tr, te) in enumerate(cv.split(F, y, groups)):
-        m = make_lgbm(seed, n_estimators).fit(F.iloc[tr], y[tr], sample_weight=_class_weights(y[tr]))
-        P[np.ix_(te, [classes.index(c) for c in m.classes_])] = m.predict_proba(F.iloc[te])
+        m, cnn = fit_season_models(F.iloc[tr], X[tr], y[tr], classes, seed, n_estimators, ensemble, log)
+        P[te] = combined_proba(m, cnn, F.iloc[te], X[te], classes)
         log(f"    fold {k + 1}/{folds}: {len(te)} held-out fields in {len(set(groups[te]))} districts")
     return P
 
@@ -319,11 +422,11 @@ class SeasonModel:
     fallow_ndvi: float
     novelty: _Novelty
     report: dict = field(default_factory=dict)
+    tempcnn: object = None
 
     def predict(self, X: np.ndarray) -> pd.DataFrame:
         F = engineer(X, self.feature_set)
-        P = np.zeros((len(F), len(self.classes)))
-        P[:, [self.classes.index(c) for c in self.model.classes_]] = self.model.predict_proba(F)
+        P = combined_proba(self.model, self.tempcnn, F, X, self.classes)
         pred = np.array(self.classes)[P.argmax(1)]
         S = prediction_sets(P, self.conformal_thr)
         S[np.arange(len(P)), P.argmax(1)] = True  # never return an empty set
@@ -342,17 +445,21 @@ class SeasonModel:
 
 
 def train_season(cache: Path, season: str, feature_set: str = "chlorophyll", local_district: str | None = None,
-                 folds: int = 5, n_estimators: int = 250, seed: int = 0, log=print) -> SeasonModel:
+                 folds: int = 5, n_estimators: int = 250, seed: int = 0, ensemble: bool = True,
+                 log=print) -> SeasonModel:
     X, y, meta = load_reference(cache, season, log)
     groups = meta["District"].astype(str).values
     classes = sorted(set(y))
     F = engineer(X, feature_set)
+    ensemble = ensemble and _torch() is not None
     log(f"croptype[{season}]: {len(y)} surveyed fields, {len(classes)} crops, {len(set(groups))} districts, "
-        f"{F.shape[1]} features ({feature_set})")
-    P = grouped_oof(F, y, groups, classes, folds, seed, n_estimators, log)
+        f"{F.shape[1]} features ({feature_set}); model: LightGBM" + (" + TempCNN" if ensemble else
+                                                                       " (PyTorch not installed: no TempCNN)"))
+    P = grouped_oof(F, X, y, groups, classes, folds, seed, n_estimators, ensemble, log)
     y_idx = np.array([classes.index(c) for c in y])
     oof_pred = np.array(classes)[P.argmax(1)]
     rep = dict(season=season, feature_set=feature_set, classes=classes, n_train=int(len(y)),
+               model="LightGBM + TempCNN ensemble" if ensemble else "LightGBM",
                class_counts=pd.Series(y).value_counts().to_dict(), districts=int(len(set(groups))),
                district_cv=metrics(y, oof_pred, classes))
     thr_m, thr_r = conformal_threshold(P, y_idx, groups)
@@ -365,9 +472,8 @@ def train_season(cache: Path, season: str, feature_set: str = "chlorophyll", loc
 
     if local_district and (groups == local_district).sum() >= 30:
         loc = groups == local_district
-        m = make_lgbm(seed, n_estimators).fit(F[~loc], y[~loc], sample_weight=_class_weights(y[~loc]))
-        Pl = np.zeros((loc.sum(), len(classes)))
-        Pl[:, [classes.index(c) for c in m.classes_]] = m.predict_proba(F[loc])
+        m, cnn = fit_season_models(F[~loc], X[~loc], y[~loc], classes, seed, n_estimators, ensemble, log)
+        Pl = combined_proba(m, cnn, F[loc], X[loc], classes)
         pl = np.array(classes)[Pl.argmax(1)]
         rep["local"] = dict(district=local_district, **metrics(y[loc], pl, classes),
                             set_coverage=float(prediction_sets(Pl, thr_r)[np.arange(loc.sum()), y_idx[loc]].mean()),
@@ -379,7 +485,7 @@ def train_season(cache: Path, season: str, feature_set: str = "chlorophyll", loc
 
     fallow = float(np.quantile(peak_ndvi(X), FALLOW_Q))
     nov = _Novelty().fit(F, y, oof_pred, groups)
-    model = make_lgbm(seed, n_estimators).fit(F, y, sample_weight=_class_weights(y))
+    model, cnn = fit_season_models(F, X, y, classes, seed, n_estimators, ensemble, log)
     imp = pd.Series(model.booster_.feature_importance("gain"), index=F.columns)
     fam = imp.groupby(lambda c: c.split("_")[0]).sum().sort_values(ascending=False)
     rep["importance_by_variable"] = (fam / fam.sum()).round(4).to_dict()
@@ -388,11 +494,12 @@ def train_season(cache: Path, season: str, feature_set: str = "chlorophyll", loc
     rep["profiles"] = {c: np.median(X[y == c][:, :, IDX["NDVI"]], 0).round(4).tolist() for c in classes}
     rep["profiles_cire"] = {c: np.median(chlorophyll_indices({k: X[y == c][:, :, IDX[k]] for k in SPECTRAL})["CIre"], 0
                                            ).round(4).tolist() for c in classes}
-    return SeasonModel(season, feature_set, classes, model, thr_r, thr_m, fallow, nov, rep)
+    return SeasonModel(season, feature_set, classes, model, thr_r, thr_m, fallow, nov, rep, tempcnn=cnn)
 
 
 def model_key(season, feature_set, n_estimators, local_district) -> str:
-    h = hashlib.sha1(json.dumps([season, feature_set, n_estimators, local_district, 3]).encode()).hexdigest()[:10]
+    ens = "tempcnn" if _torch() is not None else "lgbm"
+    h = hashlib.sha1(json.dumps([season, feature_set, n_estimators, local_district, ens, 4]).encode()).hexdigest()[:10]
     return f"croptype_{season}_{feature_set}_{h}.joblib"
 
 
