@@ -61,6 +61,12 @@ python -m cropacre.boundary.calibrate --config configs/demo_mianwali.yaml --refe
 python -m pytest tests -q
 ```
 
+To map another area without the command line, open **Project → New area** in the dashboard. Enter a
+centre point (coordinates or a Google Maps link) and a box size, or draw a box on the satellite map.
+Then pick the year and district and press **Run the pipeline**. The page writes `configs/<name>_<year>.yaml`
+and runs every stage in the background, showing live progress, a Stop button and the log. When the run
+finishes, the area appears in the area picker. One run at a time; the crop-type step needs a few GB of memory.
+
 ## Switching to the VGreen pilot
 
 Copy `configs/demo_mianwali.yaml` and set the following. No code changes are needed.

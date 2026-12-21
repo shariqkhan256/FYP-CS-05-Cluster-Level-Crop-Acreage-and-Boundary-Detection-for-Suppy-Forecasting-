@@ -14,7 +14,7 @@ for p in (ROOT, APP):
 
 import streamlit as st  # noqa: E402
 
-from common import list_runs, load_json, mtime, run_dir  # noqa: E402
+from common import list_runs, load_json, mtime, run_dir, run_label  # noqa: E402
 
 st.set_page_config(page_title="CropAcre: crop acreage for VGreen", page_icon=":material/agriculture:",
                    layout="wide")
@@ -22,16 +22,8 @@ st.set_page_config(page_title="CropAcre: crop acreage for VGreen", page_icon=":m
 from viz import fmt_date, note  # noqa: E402
 
 runs = list_runs()
-if "run" not in st.session_state:
+if st.session_state.get("run") not in runs:
     st.session_state.run = runs[-1] if runs else None
-
-
-def run_label(name: str) -> str:
-    """'demo_mianwali_2026' -> 'Mianwali 2026 (demo)'."""
-    parts = name.split("_")
-    demo = parts[0] == "demo"
-    words = " ".join(w.capitalize() for w in parts[1 if demo else 0:])
-    return words + (" (demo)" if demo else "")
 
 
 with st.sidebar:
@@ -66,6 +58,7 @@ page = st.navigation(
         ],
         "Project": [
             st.Page("app_pages/method.py", title="Method & research", icon=":material/menu_book:"),
+            st.Page("app_pages/new_area.py", title="New area", icon=":material/add_location_alt:"),
         ],
     },
     position="top",

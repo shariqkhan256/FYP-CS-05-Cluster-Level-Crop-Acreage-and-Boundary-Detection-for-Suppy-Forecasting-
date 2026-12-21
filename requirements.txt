@@ -18,6 +18,9 @@ streamlit>=1.67
 pydeck>=0.9
 altair>=6.3
 pillow>=12.2
+streamlit-folium>=0.28    # New area page: draw a box on a map
+folium>=1.0
+psutil>=7.0               # New area page: track background pipeline runs
 # Tests
 pytest>=8.4
 # Report generation

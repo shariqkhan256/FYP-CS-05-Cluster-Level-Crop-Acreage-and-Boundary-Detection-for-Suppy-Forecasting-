@@ -18,9 +18,21 @@ def mtime(p: Path) -> float:
 
 
 def list_runs() -> list[str]:
+    """Areas the pages can show: the field map exists and no pipeline run is still writing to them."""
     if not RUNS.exists():
         return []
-    return sorted(p.name for p in RUNS.iterdir() if (p / "s2_meta.json").exists())
+    from jobs import is_running
+
+    return sorted(p.name for p in RUNS.iterdir()
+                  if (p / "s2_meta.json").exists() and (p / "fields_crop.gpkg").exists() and not is_running(p.name))
+
+
+def run_label(name: str) -> str:
+    """'demo_mianwali_2026' -> 'Mianwali 2026 (demo)'; 'bhakkar_canal_2026' -> 'Bhakkar Canal 2026'."""
+    parts = name.split("_")
+    demo = parts[0] == "demo"
+    words = " ".join(w.capitalize() for w in parts[1 if demo else 0:])
+    return words + (" (demo)" if demo else "")
 
 
 def run_dir() -> Path | None:
