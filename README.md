@@ -56,7 +56,7 @@ python scripts/croptype_evaluate.py
 python -m cropacre.pipeline --config configs/demo_mianwali.yaml --stages estimate \
        --reference runs/demo_mianwali_2025/reference_sample_filled.csv
 
-# optional: tune boundary parameters on fields digitised from drone imagery
+# optional: tune boundary parameters on reference field outlines (from VGreen or traced on high-resolution imagery)
 python -m cropacre.boundary.calibrate --config configs/demo_mianwali.yaml --reference my_fields.geojson
 
 # tests (incl. reproduction of the Olofsson et al. 2014 worked example)

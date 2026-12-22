@@ -13,7 +13,7 @@ Rule followed throughout: **nothing is assumed**. Every design choice below cite
 |---|---|
 | Crop identification vs boundary identification: which is needed? (Co-supervisor 01, Industry 02) | §2 |
 | Review studies: datasets, problems, methods, results (Co-supervisor 02) | §3–§6 and the reference list |
-| Use drone images from juniors (Co-supervisor 02, Industry 02) | §3.4: used as the *reference* to calibrate and validate boundaries |
+| Use drone images from juniors (Co-supervisor 02, Industry 02) | §3.4: not obtained or used yet; if they become available they would serve only as a *reference* to calibrate and validate boundaries |
 | NDVI, chlorophyll, Sentinel-2 bands (Co-supervisor 04) | §5 and CROP_IDENTIFICATION.md §5 (measured ablation) |
 | Clustering for boundary detection (Co-supervisor 04) | §4.3: SLIC / Felzenszwalb superpixels and profile-based region merging are implemented and compared |
 | Raster area must be cross-checked; are the acres correct? (Co-supervisor 04) | §4.5: three independent area measurements per field |
@@ -42,7 +42,7 @@ So Module 1 (boundaries) feeds Module 2 (crop identification), and Module 3 turn
 | Sentinel-1 GRD (C-band SAR) | 10 m, 12 days per satellite | Free | Cloud-independent; recommended add-on if the pilot season is monsoon-cloudy. Fusion gains in smallholder regions range from a few points upward (Kazakhstan, Tajikistan, Pakistan study; Nigeria: SAR-only 85.3 % vs optical-only 81.7 % OA at 84 % cloud). |
 | Landsat 8/9 | 30 m, 8 days combined | Free | Too coarse for 0.5 ha fields |
 | PlanetScope | 3 m, daily | Commercial | Better boundaries; licence cost for VGreen |
-| Drone (UAV) | cm-level, on demand | Own flights | Too small an area for the whole cluster, but ideal for reference boundaries (§3.4) |
+| Drone (UAV) | cm-level, on demand | Own flights | Too small an area for the whole cluster; could give reference boundaries if obtained (§3.4). **Not used so far** |
 
 ### 3.2 Field size in Punjab (sets the resolution need)
 
@@ -57,13 +57,15 @@ A 0.5 ha field is about 50 Sentinel-2 10 m pixels, of which roughly a third are 
 - **AlphaEarth Foundations Satellite Embedding V1** (Google DeepMind): annual 64-d embeddings at 10 m, 2017–2025, CC-BY-4.0, as COGs on Source Cooperative / AWS. They summarise each year's multi-sensor time series.
 - **Historical data:** both layers go back to 2017, so earlier seasons in the cluster can be examined with the same pipeline (set `season` and `aef_year`).
 
-### 3.4 Role of the drone images
+### 3.4 Reference field outlines (and the role drone images could play)
 
-Drone orthomosaics give cm-level field edges over a part of the cluster. The prototype uses them as **reference polygons**, digitised in QGIS. They serve two purposes:
+**Status (Dec 2026): no drone imagery has been obtained or used, and no reference field outlines exist yet.** Drone images from earlier student projects were suggested in the meetings (Co-supervisor 02, Industry 02) but have not been received.
+
+Boundary accuracy needs reference polygons: true field outlines over a part of the cluster. They can come from VGreen (fields walked with GPS or marked by field staff) or be traced by the team in QGIS on high-resolution satellite imagery; drone orthomosaics would also work if they become available. The reference polygons serve two purposes:
 1. **Calibrating** the segmentation parameters (`python -m cropacre.boundary.calibrate`).
 2. **Measuring** boundary accuracy with the FTW benchmark metrics (dashboard → Module 1).
 
-Running a model directly on drone imagery is possible. Delineate Anything v2 accepts 0.25–10 m RGB, but see the licensing note in §4.2.
+Both tools are implemented and wait for reference polygons. Running a model directly on very high-resolution imagery (e.g. drone) is also possible: Delineate Anything v2 accepts 0.25–10 m RGB, but see the licensing note in §4.2.
 
 ## 4. Module 1: field boundary delineation
 
@@ -93,7 +95,7 @@ SLIC and Felzenszwalb superpixel clustering are available as `boundary.method` a
 
 ### 4.3 Why calibration is required (measured)
 
-On a synthetic scene with known fields (tests), changing only the profile-merge threshold from 0.06 to 0.03 moved object mIoU from **0.55 to 0.74** and detection rate from **47 % to 71 %**. The right thresholds depend on the cluster, so they are tuned once with `cropacre.boundary.calibrate` on drone- or VGreen-digitised fields, then applied to the whole cluster.
+On a synthetic scene with known fields (tests), changing only the profile-merge threshold from 0.06 to 0.03 moved object mIoU from **0.55 to 0.74** and detection rate from **47 % to 71 %**. The right thresholds depend on the cluster, so they are tuned once with `cropacre.boundary.calibrate` on reference field outlines (from VGreen or traced on high-resolution imagery; none yet), then applied to the whole cluster.
 
 ### 4.4 Upgrade path once labels exist
 
