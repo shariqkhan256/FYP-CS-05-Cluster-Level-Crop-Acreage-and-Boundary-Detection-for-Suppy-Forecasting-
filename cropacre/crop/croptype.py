@@ -19,7 +19,9 @@ Method (choices and evidence: docs/research/CROP_IDENTIFICATION.md)
    model whose errors differ. One model per season; classes under 1 % of a season are
    dropped as off-season rarities (as in the paper). The ensemble raised macro-F1 in all
    four held-out tests (docs/research/LITERATURE_REVIEW_2026.md section 8.3). Without
-   PyTorch installed the model falls back to LightGBM alone.
+   PyTorch installed the model falls back to LightGBM alone. The TempCNN trains on an NVIDIA
+   GPU when PyTorch has CUDA support for it (e.g. RTX 5070 with a CUDA 12.8+ build), else on
+   the CPU; set CROPACRE_DEVICE=cpu or =cuda to force one (docs/WORKSTATION_SETUP.md).
 3. Evaluation the honest way: folds grouped by district (no district on both sides),
    plus "leave-Mianwali-out" - trained without Mianwali, tested on Mianwali's own
    surveyed fields - which is the accuracy to expect in our AOI.
@@ -36,6 +38,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import urllib.request
@@ -222,6 +225,42 @@ def _torch():
     return torch
 
 
+_DEVICE = None
+
+
+def tempcnn_device(torch=None):
+    """Where the TempCNN runs: "cuda" when a usable NVIDIA GPU is present, else "cpu".
+
+    CROPACRE_DEVICE=cpu|cuda|auto overrides the choice. "auto" (the default) also runs one tiny
+    kernel on the GPU first, so a PyTorch build without kernels for the card (for example a
+    CUDA 12.6 build on an RTX 50-series GPU) falls back to the CPU instead of crashing."""
+    global _DEVICE
+    torch = torch or _torch()
+    if torch is None:
+        return "cpu"
+    want = os.environ.get("CROPACRE_DEVICE", "auto").strip().lower()
+    if want == "cpu":
+        return "cpu"
+    if want == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("CROPACRE_DEVICE=cuda but PyTorch sees no CUDA GPU "
+                               "(CPU-only PyTorch build, or no NVIDIA driver)")
+        return "cuda"
+    if _DEVICE is None:
+        _DEVICE = "cpu"
+        if torch.cuda.is_available():
+            try:
+                (torch.ones(8, device="cuda") * 2).sum().item()
+                _DEVICE = "cuda"
+            except Exception as e:  # noqa: BLE001 - any CUDA failure means "use the CPU"
+                print(f"    TempCNN: CUDA GPU found but not usable ({str(e).splitlines()[0]}); using the CPU")
+    return _DEVICE
+
+
+def _device_name(torch, dev: str) -> str:
+    return f"GPU {torch.cuda.get_device_name(0)}" if dev == "cuda" else "CPU"
+
+
 def _tempcnn_net(torch, c_in: int, n_cls: int, T: int, h: int = 64, drop: float = 0.3):
     """Pelletier et al. (2019): three 1-D convolutions over the months, then a dense layer."""
     nn = torch.nn
@@ -251,19 +290,23 @@ class TempCNNEnsemble:
     def fit(self, X: np.ndarray, y: np.ndarray, log=print):
         torch = _torch()
         torch.set_flush_denormal(True)
-        Xt = torch.from_numpy(self._prep(X))
-        yt = torch.from_numpy(np.array([self.classes.index(c) for c in y], dtype=np.int64))
-        wt = torch.from_numpy(_class_weights(y).astype(np.float32))
+        dev = tempcnn_device(torch)
+        if dev == "cuda":
+            torch.backends.cudnn.benchmark = True
+        # the whole training set fits on the GPU (85k fields x 7 months x 28 channels ~ 70 MB)
+        Xt = torch.from_numpy(self._prep(X)).to(dev)
+        yt = torch.from_numpy(np.array([self.classes.index(c) for c in y], dtype=np.int64)).to(dev)
+        wt = torch.from_numpy(_class_weights(y).astype(np.float32)).to(dev)
         self.T = X.shape[1]
         steps = int(np.ceil(len(y) / self.batch))
         for seed in self.seeds:
             torch.manual_seed(seed)
-            net = _tempcnn_net(torch, X.shape[2], len(self.classes), self.T)
+            net = _tempcnn_net(torch, X.shape[2], len(self.classes), self.T).to(dev)
             opt = torch.optim.AdamW(net.parameters(), 2e-3, weight_decay=1e-4)
             sched = torch.optim.lr_scheduler.OneCycleLR(opt, 4e-3, total_steps=self.epochs * steps)
             net.train()
             for _ in range(self.epochs):
-                perm = torch.randperm(len(yt))
+                perm = torch.randperm(len(yt), device=dev)
                 for i in range(0, len(yt), self.batch):
                     b = perm[i:i + self.batch]
                     loss = torch.nn.functional.cross_entropy(net(Xt[b]), yt[b], reduction="none")
@@ -273,19 +316,25 @@ class TempCNNEnsemble:
                     opt.step()
                     sched.step()
             self.states.append({k: v.detach().cpu().numpy() for k, v in net.state_dict().items()})
-            log(f"    TempCNN {len(self.states)}/{len(self.seeds)} trained on {len(y)} fields")
+            log(f"    TempCNN {len(self.states)}/{len(self.seeds)} trained on {len(y)} fields "
+                f"({_device_name(torch, dev)})")
         return self
 
     def predict_proba(self, X: np.ndarray) -> np.ndarray:
         torch = _torch()
-        Xt = torch.from_numpy(self._prep(X))
+        dev = tempcnn_device(torch)
+        Z = self._prep(X)
         out = []
         for st in self.states:
             net = _tempcnn_net(torch, X.shape[2], len(self.classes), self.T)
             net.load_state_dict({k: torch.from_numpy(v) for k, v in st.items()})
-            net.eval()
+            net.to(dev).eval()
+            parts = []
             with torch.no_grad():
-                out.append(torch.softmax(net(Xt), 1).numpy())
+                for i in range(0, len(Z), 16384):          # bounded memory on GPU and CPU
+                    xb = torch.from_numpy(Z[i:i + 16384]).to(dev)
+                    parts.append(torch.softmax(net(xb), 1).cpu().numpy())
+            out.append(np.concatenate(parts) if parts else np.zeros((0, len(self.classes)), np.float32))
         return np.mean(out, 0)
 
 

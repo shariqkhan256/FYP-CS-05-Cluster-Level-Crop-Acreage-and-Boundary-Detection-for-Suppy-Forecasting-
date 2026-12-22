@@ -38,6 +38,14 @@ The literature study and the evidence behind every design choice are in **[docs/
 
 ## Quick start
 
+On the lab workstation (Windows, NVIDIA RTX 5070) use the setup script instead; it installs
+Python 3.12 packages with CUDA PyTorch, runs the tests and starts the dashboard on
+`0.0.0.0:8501`. See [docs/WORKSTATION_SETUP.md](docs/WORKSTATION_SETUP.md):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\setup_workstation.ps1 -DataDir D:\CropAcre_transfer
+```
+
 ```bash
 pip install -r requirements.txt
 

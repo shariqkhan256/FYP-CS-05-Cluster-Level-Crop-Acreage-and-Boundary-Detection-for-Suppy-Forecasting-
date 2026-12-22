@@ -15,6 +15,8 @@ requests>=2.34
 PyYAML>=6.0
 # Crop-type TempCNN (optional; without it the crop-type model is LightGBM alone).
 # CPU build: pip install torch --index-url https://download.pytorch.org/whl/cpu
+# NVIDIA RTX 50-series (CUDA 12.8+ needed): pip install torch --index-url https://download.pytorch.org/whl/cu130
+#   - scripts/setup_workstation.ps1 does this; install it before the rest of this file.
 torch>=2.6
 # Dashboard
 streamlit>=1.67

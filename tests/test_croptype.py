@@ -71,3 +71,18 @@ def test_tempcnn_ensemble_learns_and_pickles():
     P = cnn.predict_proba(X)
     assert P.shape == (n, 2) and np.allclose(P.sum(1), 1, atol=1e-5)
     assert (np.array(["Mustard", "Wheat"])[P.argmax(1)] == y).mean() > 0.9
+
+
+def test_tempcnn_device_choice(monkeypatch):
+    import pytest
+
+    torch = pytest.importorskip("torch")
+    monkeypatch.setenv("CROPACRE_DEVICE", "cpu")
+    assert ct.tempcnn_device(torch) == "cpu"
+    monkeypatch.setenv("CROPACRE_DEVICE", "auto")
+    monkeypatch.setattr(ct, "_DEVICE", None)
+    assert ct.tempcnn_device(torch) == ("cuda" if torch.cuda.is_available() else "cpu")
+    if not torch.cuda.is_available():
+        monkeypatch.setenv("CROPACRE_DEVICE", "cuda")
+        with pytest.raises(RuntimeError):
+            ct.tempcnn_device(torch)
