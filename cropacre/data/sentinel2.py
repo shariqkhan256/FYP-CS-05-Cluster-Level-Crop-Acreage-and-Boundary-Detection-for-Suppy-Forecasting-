@@ -60,7 +60,7 @@ GDAL_ENV = dict(
     GDAL_HTTP_MERGE_CONSECUTIVE_RANGES="YES",
     GDAL_HTTP_MULTIPLEX="YES",
     GDAL_HTTP_VERSION="2",
-    GDAL_HTTP_TIMEOUT="90",         # a connection that dies (e.g. the PC sleeps) fails and is retried
+    GDAL_HTTP_TIMEOUT="25",         # a connection that dies (e.g. the PC sleeps) fails and is retried
     GDAL_HTTP_CONNECTTIMEOUT="30",
 )
 
@@ -154,10 +154,21 @@ def read_to_grid(href: str, grid: Grid, resampling=Resampling.bilinear, nodata=0
     """Read one band into the grid. Same-CRS sources (the normal case: S2 tiles share the
     AOI's UTM zone and 10/20 m lattice) use a direct windowed read, which fetches far fewer
     bytes than the GDAL warper; anything else falls back to WarpedVRT."""
+    try:
+        return _read_band(href, grid, resampling, nodata)
+    except rasterio.errors.RasterioIOError:
+        if not isinstance(href, str) or not href.startswith("https://sentinel-cogs.s3.us-west-2.amazonaws.com/"):
+            raise
+        from .range_reader import RangeReader
+        return _read_band("band.tif", grid, resampling, nodata,
+                          opener=lambda path, mode="rb": RangeReader(href))
+
+
+def _read_band(href, grid, resampling, nodata, **options):
     from rasterio.windows import from_bounds
 
     with rasterio.Env(**GDAL_ENV):
-        with rasterio.open(href) as src:
+        with rasterio.open(href, **options) as src:
             if src.crs and src.crs.to_string() == grid.crs:
                 w = from_bounds(*grid.bounds, src.transform)
                 inside = (w.col_off >= 0 and w.row_off >= 0 and w.col_off + w.width <= src.width

@@ -236,7 +236,7 @@ def build_season_composites(cfg: RunConfig) -> dict:
             continue
         start, end = ct.season_window(season, year)
         log(f"M2b: monthly composites for {ct.season_name(season, year)} ({start} .. {end})")
-        c = monthly_composites(meta["bbox"], grid, start, end, log=log)
+        c = monthly_composites(meta["bbox"], grid, start, end, log=log, cache_dir=rd / ".band_cache")
         X, counts = field_stats(lab10, c["data"], fid)
         np.savez_compressed(comp_path, X=X, counts=counts, months=c["months"], fid=fid,
                             ndvi=c["data"][:, IDX_NDVI].astype(np.float16), n_obs=c["n_obs"],

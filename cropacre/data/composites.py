@@ -78,7 +78,7 @@ def scene_indices(b: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
 
 
 def monthly_composites(bbox, grid: Grid, start: str, end: str, max_scene_cloud: float = 70.0,
-                       min_clear_fraction: float = 0.02, workers: int = 12, log=print) -> dict:
+                       min_clear_fraction: float = 0.02, workers: int = 6, log=print, cache_dir=None) -> dict:
     """Median composite per calendar month in [start, end].
 
     Returns dict(data=float32[M, 14, H, W] (NaN = no clear observation that month),
@@ -93,11 +93,27 @@ def monthly_composites(bbox, grid: Grid, start: str, end: str, max_scene_cloud: 
     log(f"composites: {len(items)} scenes (cloud < {max_scene_cloud}%) on {len(by_date)} days, "
         f"{months[0][2]}..{months[-1][2]}")
 
+    def _band(url):
+        if cache_dir is None:
+            return with_retries(read_to_grid, url, grid, Resampling.nearest)
+        import hashlib
+        from pathlib import Path
+        from uuid import uuid4
+
+        root = Path(cache_dir)
+        root.mkdir(parents=True, exist_ok=True)
+        key = hashlib.sha256(repr((url, grid, "nearest")).encode()).hexdigest()
+        dest = root / (key + ".npy")
+        if dest.exists():
+            return np.load(dest, allow_pickle=False)
+        arr = with_retries(read_to_grid, url, grid, Resampling.nearest)
+        tmp = root / (uuid4().hex + ".tmp.npy")
+        np.save(tmp, arr)
+        tmp.replace(dest)
+        return arr
+
     def _scl(d):
-        try:
-            scl = with_retries(read_to_grid, by_date[d].assets["scl"].href, grid, Resampling.nearest)
-        except Exception:
-            return None
+        scl = _band(by_date[d].assets["scl"].href)
         return scl if (scl > 0).mean() >= 0.99 else None
 
     M = len(months)
@@ -117,8 +133,7 @@ def monthly_composites(bbox, grid: Grid, start: str, end: str, max_scene_cloud: 
         tasks = [(d, b) for d in keep for b in SPECTRAL]
         with ThreadPoolExecutor(max_workers=workers) as pool:
             raw = dict(zip(tasks, pool.map(
-                lambda t: with_retries(read_to_grid, by_date[t[0]].assets[BANDS10[t[1]]].href, grid,
-                                       Resampling.nearest), tasks)))
+                lambda t: _band(by_date[t[0]].assets[BANDS10[t[1]]].href), tasks)))
         stack = np.full((len(keep), len(VARIABLES), grid.height, grid.width), np.nan, np.float32)
         for i, d in enumerate(keep):
             it = by_date[d]
